@@ -1,0 +1,11 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const ctx=vm.createContext({});vm.runInContext(fs.readFileSync(__dirname+'/Code.gs','utf8'),ctx);
+const out=ctx.normalize_({routes:[{visits:[{}, {shipmentIndex:2}],metrics:{travelDistanceMeters:123,totalDuration:'90s'}}]},['A','B','C'],[{label:'Monday'}]);
+assert.equal(out.routes[0].stops.map(x=>x.address).join(','),'A,C');
+assert.equal(out.unassigned.join(','),'B');
+assert.equal(out.routes[0].meters,123);
+assert.throws(()=>ctx.normalize_({routes:[{visits:[{},{}]}]},['A'],[{label:'Monday'}]));
+assert.throws(()=>ctx.normalize_({routes:[{vehicleIndex:3,visits:[{}]}]},['A'],[{label:'Monday'}]));
+assert.equal(ctx.datePlus_('2027-01-04',1),'2027-01-05');
+assert.throws(()=>ctx.datePlus_('2027-02-30',0));
+console.log('Route response and date checks passed.');
