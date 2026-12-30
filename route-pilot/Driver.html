@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <base target="_top"><title>Moodie Route Planner</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700}#status{white-space:pre-wrap}#status:empty{display:none}
+*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
 </style></head>
 <body><main>
 <header><h1>Moodie Route Planner</h1><p>Plan Monday first. Use Tuesday when needed.</p></header>
@@ -15,15 +15,42 @@
 <div class="pair"><div><label for="monStart">Monday start (CT)</label><input id="monStart" type="time" value="09:00" required></div><div><label for="monEnd">Monday end (CT)</label><input id="monEnd" type="time" value="17:00" required></div>
 <div><label for="tueStart">Tuesday start (CT)</label><input id="tueStart" type="time" value="09:00" required></div><div><label for="tueEnd">Tuesday end (CT)</label><input id="tueEnd" type="time" value="17:00" required></div></div>
 <label for="serviceMinutes">Minutes at each stop</label><input id="serviceMinutes" type="number" min="1" max="30" value="5" required>
-<label for="addresses">Delivery addresses — one per line</label><textarea id="addresses" required placeholder="Enter full test addresses, up to 36."></textarea>
+<label for="source">Delivery address source</label><select id="source"><option value="sheet">WooCommerce test orders (Google Sheets)</option><option value="manual">Manual test addresses</option></select>
+<div id="sheetControls"><button class="secondary" type="button" id="load">Load test orders for selected Monday</button><div id="importPreview" class="import-preview" role="status" aria-live="polite">Choose a delivery Monday, then load test orders.</div></div>
+<div id="manualControls" hidden><label for="addresses">Delivery addresses — one per line</label><textarea id="addresses" placeholder="Enter full test addresses, up to 36."></textarea></div>
 <button id="submit" type="submit">Optimize delivery routes</button></form>
 <section id="status" role="status" aria-live="polite"></section><div id="results"></div>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;};
+let loaded=null,busy=false;
+function controls(){
+ const sheet=$('source').value==='sheet';
+ $('sheetControls').hidden=!sheet;$('manualControls').hidden=sheet;
+ $('addresses').required=!sheet;
+ $('load').disabled=busy||!$('monday').value;
+ $('source').disabled=busy;$('monday').disabled=busy;
+ $('submit').disabled=busy||(sheet&&!loaded);
+}
+function invalidate(){
+ loaded=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
+}
+function failure(err){
+ busy=false;controls();$('status').textContent=err.message||'Request failed.';
+}
+$('source').addEventListener('change',invalidate);$('monday').addEventListener('change',invalidate);
+$('load').addEventListener('click',()=>{
+ const monday=$('monday').value;if(!monday)return;
+ loaded=null;busy=true;controls();$('results').replaceChildren();$('status').textContent='';$('importPreview').textContent='Loading test orders…';
+ google.script.run.withSuccessHandler(data=>{
+  loaded=data;busy=false;controls();
+  const panel=$('importPreview');panel.replaceChildren(el('strong',data.orders.length+' test order(s) · '+data.duos+' DUOs'),el('p','Cutoff: '+data.cycle+' · Test snapshot only','muted'));
+  const list=el('ul');data.orders.forEach(o=>list.append(el('li','#'+o.orderId+' · '+o.duos+' DUO(s) · '+o.address)));panel.append(list);
+ }).withFailureHandler(err=>{loaded=null;$('importPreview').textContent='No orders loaded.';failure(err);}).loadPilotOrders(monday);
+});
 function showPlan(data){
- $('submit').disabled=false;$('status').textContent=data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':'Route calculated. Times are estimates.';
+ busy=false;controls();$('status').textContent=data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':'Route calculated. Times are estimates.';
  const results=$('results');results.replaceChildren();
  for(const r of data.routes){
   const box=el('section');box.append(el('h2',r.day+' · '+r.stops.length+' stops'));
@@ -31,15 +58,23 @@ function showPlan(data){
   box.append(el('p',(r.meters/1609.344).toFixed(1)+' mi'+(minutes!==null?' · '+Math.floor(minutes/60)+'h '+minutes%60+'m total':''),'muted'));
   r.stops.forEach((s,i)=>{
    const stop=el('div',null,'stop');stop.append(el('strong',(i+1)+'. '+s.address));
+   if(s.orderId)stop.append(el('div','Order #'+s.orderId+' · '+s.duos+' DUO(s)','muted'));
    if(s.eta)stop.append(el('div',new Date(s.eta).toLocaleString('en-US',{timeZone:'America/Chicago',hour:'numeric',minute:'2-digit'})+' CT estimated','muted'));
-   const a=el('a','Navigate in Google Maps','nav');a.target='_blank';a.rel='noopener noreferrer';a.href='https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(s.address)+'&travelmode=driving&dir_action=navigate';stop.append(a);box.append(stop);
+   const a=el('a','Navigate in Google Maps','nav');a.target='_blank';a.rel='noopener noreferrer';a.href='https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(s.navigationAddress||s.address)+'&travelmode=driving&dir_action=navigate';stop.append(a);box.append(stop);
   });results.append(box);
  }
- if(data.unassigned.length){const box=el('section');box.append(el('h2','Unscheduled stops'));data.unassigned.forEach(x=>box.append(el('p',x,'warn')));results.append(box);}
+ if(data.unassigned.length){const box=el('section');box.append(el('h2','Unscheduled stops'));data.unassigned.forEach(x=>box.append(el('p',typeof x==='string'?x:'#'+x.orderId+' · '+x.duos+' DUO(s) · '+x.address,'warn')));results.append(box);}
 }
 $('planner').addEventListener('submit',e=>{
- e.preventDefault();$('submit').disabled=true;$('results').replaceChildren();$('status').textContent='Calculating routes…';
- const input={};['monday','origin','destination','monStart','monEnd','tueStart','tueEnd','serviceMinutes','addresses'].forEach(k=>input[k]=$(k).value);
- google.script.run.withSuccessHandler(showPlan).withFailureHandler(err=>{$('submit').disabled=false;$('status').textContent=err.message||'Route calculation failed.';}).planRoute(input);
+ e.preventDefault();if(busy)return;
+ const source=$('source').value;if(source==='sheet'&&!loaded)return;
+ const input={source:source};['monday','origin','destination','monStart','monEnd','tueStart','tueEnd','serviceMinutes','addresses'].forEach(k=>input[k]=$(k).value);
+ if(source==='sheet'){input.addresses='';input.fingerprint=loaded.fingerprint;}
+ busy=true;controls();$('results').replaceChildren();$('status').textContent='Calculating routes…';
+ google.script.run.withSuccessHandler(showPlan).withFailureHandler(err=>{
+  if(source==='sheet'){loaded=null;$('importPreview').textContent='Reload test orders before retrying.';}
+  failure(err);
+ }).planRoute(input);
 });
+controls();
 </script></body></html>
