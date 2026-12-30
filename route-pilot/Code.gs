@@ -22,6 +22,56 @@ function datePlus_(date,n) {
   d.setUTCDate(d.getUTCDate()+n);
   return d.toISOString().slice(0,10);
 }
+// The delivery Monday is six calendar days after the cutoff Tuesday.
+const PILOT_HEADERS=['Mode','Cutoff Tuesday','Order ID','DUOs','Street Address','Address 2','City','State','ZIP Code','Country'];
+function cutoffForMonday_(monday) {
+  datePlus_(monday,0);
+  if(new Date(monday+'T00:00:00Z').getUTCDay()!==1) throw new Error('Select a Monday.');
+  return datePlus_(monday,-6);
+}
+function parsePilotRows_(values,cycle) {
+  if(!Array.isArray(values)||!Array.isArray(values[0])||JSON.stringify(values[0])!==JSON.stringify(PILOT_HEADERS)) {
+    throw new Error('Unexpected test snapshot headers. Re-export from Moodie Order Sync.');
+  }
+  const orders=[],ids=new Set();
+  for(const row of values.slice(1)) {
+    if(!Array.isArray(row)) throw new Error('Invalid test snapshot row.');
+    if(row.every(v=>v===''||v==null))continue;
+    if(row.length!==10||row[0]!=='TEST ONLY'||row[1]!==cycle)throw new Error('Non-test or wrong-cycle row found. Import blocked.');
+    const id=String(row[2]),qty=Number(row[3]);
+    if(!/^[1-9][0-9]{0,9}$/.test(id)||ids.has(id)||typeof row[3]!=='number'||!Number.isSafeInteger(qty)||qty<1)throw new Error('Invalid or duplicate order ID or quantity. Import blocked.');
+    const [street,unit,city,state,zip,country]=row.slice(4).map(v=>String(v==null?'':v).trim());
+    if(!street||!city||!/^[A-Z]{2}$/.test(state)||!/^\d{5}(?:-\d{4})?$/.test(zip)||country!=='US'||[street,unit,city].some(v=>/[\r\n]/.test(v)))throw new Error('A test order has an incomplete US delivery address.');
+    const navigationAddress=[street,city,state+' '+zip,country].join(', ');
+    const address=[street,unit,city,state+' '+zip,country].filter(Boolean).join(', ');
+    if(address.length>300)throw new Error('A test delivery address is too long.');
+    ids.add(id);orders.push({orderId:id,duos:qty,address:address,navigationAddress:navigationAddress});
+  }
+  if(!orders.length)throw new Error('No test orders in this cycle. Export test orders from WooCommerce first.');
+  if(orders.length>36)throw new Error('Pilot supports at most 36 stops. Reduce the test snapshot.');
+  return orders;
+}
+function fingerprint_(orders) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(orders),Utilities.Charset.UTF_8));
+}
+function pilotSnapshot_(monday) {
+  const cycle=cutoffForMonday_(monday);
+  const id=(PropertiesService.getScriptProperties().getProperty('DELIVERY_SPREADSHEET_ID')||'').trim();
+  if(!/^[A-Za-z0-9_-]{15,150}$/.test(id))throw new Error('Set DELIVERY_SPREADSHEET_ID in Script Properties.');
+  const range=encodeURIComponent("'Pilot Orders "+cycle+"'!A1:J101");
+  const r=UrlFetchApp.fetch('https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(id)+'/values/'+range+'?valueRenderOption=UNFORMATTED_VALUE',{
+    method:'get',headers:{Authorization:'Bearer '+ScriptApp.getOAuthToken()},muteHttpExceptions:true,followRedirects:false
+  });
+  const status=r.getResponseCode();
+  if(status===400||status===404)throw new Error('Test snapshot not found for cutoff '+cycle+'. Export selected test orders in WooCommerce first.');
+  if(status!==200)throw new Error('Google Sheets read failed (HTTP '+status+'). Check authorization, spreadsheet access and Sheets API.');
+  const orders=parsePilotRows_(JSON.parse(r.getContentText()).values,cycle);
+  return {cycle:cycle,monday:monday,orders:orders,duos:orders.reduce((n,o)=>n+o.duos,0),fingerprint:fingerprint_(orders)};
+}
+function loadPilotOrders(monday) {
+  requireOwner_();
+  return pilotSnapshot_(String(monday||''));
+}
 function time_(date,t) {
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(t)) throw new Error('Enter valid delivery hours.');
   const d=Utilities.parseDate(date+' '+t,TZ,'yyyy-MM-dd HH:mm');
@@ -43,7 +93,7 @@ function optimize_(project,shipments,vehicles) {
   if (r.getResponseCode()!==200) throw new Error('Google routing returned HTTP '+r.getResponseCode()+'. Check Cloud API, billing, permissions and project configuration. No route was saved.');
   return JSON.parse(r.getContentText());
 }
-function normalize_(response,addresses,vehicles) {
+function normalize_(response,addresses,vehicles,orders) {
   const seen=new Set(),routes=[];
   for (const r of response.routes || []) {
     const v=Number(r.vehicleIndex || 0);
@@ -52,11 +102,11 @@ function normalize_(response,addresses,vehicles) {
     for(const visit of r.visits || []) {
       const i=Number(visit.shipmentIndex || 0);
       if(!Number.isInteger(i)||i<0||i>=addresses.length||seen.has(i)||visit.isPickup) throw new Error('Routing response could not be verified.');
-      seen.add(i); stops.push({address:addresses[i],eta:visit.startTime||null});
+      seen.add(i); stops.push(Object.assign({address:addresses[i],eta:visit.startTime||null},orders?orders[i]:{}));
     }
     if(stops.length) routes.push({day:vehicles[v].label,stops:stops,meters:r.metrics && r.metrics.travelDistanceMeters || 0,duration:r.metrics && r.metrics.totalDuration || null});
   }
-  return {routes:routes,unassigned:addresses.filter((a,i)=>!seen.has(i)),count:addresses.length};
+  return {routes:routes,unassigned:addresses.map((a,i)=>orders?orders[i]:a).filter((a,i)=>!seen.has(i)),count:addresses.length};
 }
 function planRoute(input) {
   requireOwner_();
@@ -64,9 +114,16 @@ function planRoute(input) {
   if (!/^[a-z][a-z0-9-]{4,29}$/.test(project)) throw new Error('Configure CLOUD_PROJECT_ID in Script Properties.');
   if (!input || typeof input!=='object') throw new Error('Missing route details.');
   const date=String(input.monday||'');
-  datePlus_(date,0);
-  if(new Date(date+'T00:00:00Z').getUTCDay()!==1) throw new Error('Select a Monday.');
-  const addresses=String(input.addresses||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+  cutoffForMonday_(date);
+  const source=String(input.source||'manual');
+  if(!['manual','sheet'].includes(source))throw new Error('Unknown address source.');
+  let orders=null;
+  if(source==='sheet') {
+    const snapshot=pilotSnapshot_(date);
+    if(String(input.fingerprint||'')!==snapshot.fingerprint)throw new Error('Test orders changed or were not loaded. Load test orders again before planning.');
+    orders=snapshot.orders;
+  }
+  const addresses=orders?orders.map(o=>o.address):String(input.addresses||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
   const origin=String(input.origin||'').trim(),destination=String(input.destination||'').trim()||origin;
   if(!origin||origin.length>300||destination.length>300||!addresses.length||addresses.length>36||addresses.some(a=>a.length>300)) throw new Error('Provide a departure address and 1–36 full delivery addresses.');
   const minutes=Number(input.serviceMinutes);
@@ -83,12 +140,13 @@ function planRoute(input) {
     const mon=shift_(date,input.monStart,input.monEnd,from,to,'Monday');
     const tue=shift_(datePlus_(date,1),input.tueStart,input.tueEnd,from,to,'Tuesday');
     if(mon.startTimeWindows[0].startTime <= new Date().toISOString())throw new Error('Choose a future Monday and start time.');
-    const shipments=addresses.map((address,i)=>({label:'stop-'+i,penaltyCost:100000,deliveries:[{arrivalLocation:coordinate_(address),duration:(minutes*60)+'s'}]}));
-    const monday=normalize_(optimize_(project,shipments,[mon]),addresses,[mon]);
+    const shipments=addresses.map((address,i)=>({label:'stop-'+i,penaltyCost:100000,deliveries:[{arrivalLocation:coordinate_(orders?orders[i].navigationAddress:address),duration:(minutes*60)+'s'}]}));
+    const monday=normalize_(optimize_(project,shipments,[mon]),addresses,[mon],orders);
     if(!monday.unassigned.length)return monday;
     // Strong per-stop Tuesday weighting: favor serving every stop, then Monday, then travel cost.
     // These are solver weights only, not prices or billing charges.
     const overflowShipments=shipments.map(s=>Object.assign({},s,{penaltyCost:10000000,costsPerVehicle:[0,10000]}));
-    return normalize_(optimize_(project,overflowShipments,[mon,Object.assign({},tue,{fixedCost:100})]),addresses,[mon,tue]);
+    return normalize_(optimize_(project,overflowShipments,[mon,Object.assign({},tue,{fixedCost:100})]),addresses,[mon,tue],orders);
   } finally {lock.releaseLock();}
 }
+
