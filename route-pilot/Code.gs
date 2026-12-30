@@ -9,12 +9,37 @@ function doGet() {
   requireOwner_();
   return HtmlService.createHtmlOutputFromFile('Driver').setTitle('Moodie Route Planner');
 }
-function coordinate_(address) {
-  const r = Maps.newGeocoder().setRegion('us').geocode(address);
-  if (r.status !== 'OK' || !r.results || r.results.length !== 1 || r.results[0].partial_match) throw new Error('An address could not be resolved unambiguously. Check the full street, city, state and ZIP.');
-  const x = r.results[0], p = x.geometry && x.geometry.location;
-  if (!p || !Number.isFinite(p.lat) || !Number.isFinite(p.lng) || !['ROOFTOP','RANGE_INTERPOLATED'].includes(x.geometry.location_type)) throw new Error('An address did not resolve to a street-level location. Check the address.');
-  return {latitude:p.lat, longitude:p.lng};
+function coordinate_(address,label) {
+  label=label||'Address';
+  let r;
+  try {r=Maps.newGeocoder().setRegion('us').geocode(address);}
+  catch(e){throw new Error(label+': Google address validation is temporarily unavailable.');}
+  if(!r||r.status!=='OK'||!Array.isArray(r.results)||!r.results.length) {
+    throw new Error(label+': no confirmed address match. Check street number, city and ZIP.');
+  }
+  if(r.results.length!==1||r.results[0].partial_match) {
+    throw new Error(label+': ambiguous or partial address match. Check street number, city and ZIP.');
+  }
+  const x=r.results[0],p=x.geometry&&x.geometry.location;
+  if(!p||!Number.isFinite(p.lat)||!Number.isFinite(p.lng)||
+    !['ROOFTOP','RANGE_INTERPOLATED'].includes(x.geometry.location_type)) {
+    const type=x.geometry&&x.geometry.location_type;
+    const reason=type==='GEOMETRIC_CENTER'?'Google returned a center point':type==='APPROXIMATE'?'Google returned an approximate location':'Google did not confirm a street-level location';
+    throw new Error(label+': '+reason+'. Verify the complete street address.');
+  }
+  return {latitude:p.lat,longitude:p.lng};
+}
+function validateLocations_(origin,destination,addresses,orders) {
+  const errors=[];
+  function check(address,label) {
+    try{return coordinate_(address,label);}
+    catch(e){errors.push(e.message);return null;}
+  }
+  const from=check(origin,'Departure address');
+  const to=destination===origin?from:check(destination,'Return address');
+  const stops=addresses.map((address,i)=>check(orders?orders[i].navigationAddress:address,orders?'Order #'+orders[i].orderId:'Manual stop #'+(i+1)));
+  if(errors.length)throw new Error('Address validation failed. No route optimization attempt used.\n'+errors.join('\n'));
+  return {from:from,to:to,stops:stops};
 }
 function datePlus_(date,n) {
   const d = new Date(date+'T00:00:00Z');
@@ -134,13 +159,20 @@ function planRoute(input) {
   try {
     const props=PropertiesService.getScriptProperties(),day=Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd');
     const key='PILOT_RUNS_'+day,n=Number(props.getProperty(key)||0);
-    if(n>=3)throw new Error('Daily pilot planning limit reached (3 runs).');
-    props.setProperty(key,String(n+1));
-    const from=coordinate_(origin),to=destination===origin?from:coordinate_(destination);
-    const mon=shift_(date,input.monStart,input.monEnd,from,to,'Monday');
-    const tue=shift_(datePlus_(date,1),input.tueStart,input.tueEnd,from,to,'Tuesday');
+    // Validate delivery hours before any paid routing or geocoding work.
+    const mon=shift_(date,input.monStart,input.monEnd,null,null,'Monday');
+    const tue=shift_(datePlus_(date,1),input.tueStart,input.tueEnd,null,null,'Tuesday');
     if(mon.startTimeWindows[0].startTime <= new Date().toISOString())throw new Error('Choose a future Monday and start time.');
-    const shipments=addresses.map((address,i)=>({label:'stop-'+i,penaltyCost:100000,deliveries:[{arrivalLocation:coordinate_(orders?orders[i].navigationAddress:address),duration:(minutes*60)+'s'}]}));
+    // Separate bounded quota for geocoding; a rejected address does not consume a routing run.
+    const validationKey='PILOT_ADDRESS_CHECKS_'+day,v=Number(props.getProperty(validationKey)||0);
+    if(!Number.isSafeInteger(v)||v<0||v>=10)throw new Error('Daily pilot address validation limit reached (10 checks).');
+    props.setProperty(validationKey,String(v+1));
+    const locations=validateLocations_(origin,destination,addresses,orders);
+    mon.startLocation=tue.startLocation=locations.from;
+    mon.endLocation=tue.endLocation=locations.to;
+    const shipments=locations.stops.map((location,i)=>({label:'stop-'+i,penaltyCost:100000,deliveries:[{arrivalLocation:location,duration:(minutes*60)+'s'}]}));
+    if(!Number.isSafeInteger(n)||n<0||n>=3)throw new Error('Address validation passed, but daily pilot planning limit reached (3 runs).');
+    props.setProperty(key,String(n+1));
     const monday=normalize_(optimize_(project,shipments,[mon]),addresses,[mon],orders);
     if(!monday.unassigned.length)return monday;
     // Strong per-stop Tuesday weighting: favor serving every stop, then Monday, then travel cost.
@@ -149,4 +181,5 @@ function planRoute(input) {
     return normalize_(optimize_(project,overflowShipments,[mon,Object.assign({},tue,{fixedCost:100})]),addresses,[mon,tue],orders);
   } finally {lock.releaseLock();}
 }
+
 
