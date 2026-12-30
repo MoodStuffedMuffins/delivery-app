@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Moodie Order Sync — Connection Pilot
- * Description: Private Google Sheets connection, eligibility preview, and explicitly selected local test-order snapshots.
- * Version: 0.2.0
+ * Description: Private Google Sheets connection, eligibility preview, and optional scheduled local test-order snapshots.
+ * Version: 0.3.0
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: Mood Stuffed Muffins
@@ -135,7 +135,7 @@ function moodie_sync_pilot_test_ids($input) {
     sort($ids,SORT_NUMERIC);
     return $ids;
 }
-function moodie_sync_pilot_test_values($cycle,$ids) {
+function moodie_sync_pilot_test_values($cycle,$ids,$strict=true) {
     if (!moodie_sync_pilot_local()) throw new RuntimeException('Test export is restricted to the local Moodie site.');
     $values=array(array('Mode','Cutoff Tuesday','Order ID','DUOs','Street Address','Address 2','City','State','ZIP Code','Country'));
     $found=array();
@@ -146,7 +146,8 @@ function moodie_sync_pilot_test_values($cycle,$ids) {
         if (moodie_sync_pilot_classify($row,$order,$cycle)!=='eligible' ||
             $order->get_payment_method_title()!=='Test Payment' ||
             !$order->get_payment_method() || !$order->get_shipping_country()) {
-            throw new RuntimeException('Selected order #'.$id.' is not an eligible local Test Payment order. Nothing exported.');
+            if ($strict) throw new RuntimeException('Selected order #'.$id.' is not an eligible local Test Payment order. Nothing exported.');
+            continue;
         }
         $found[]=$id;
         $values[]=array('TEST ONLY',$cycle,(string)$id,(int)$row['quantity'],
@@ -154,17 +155,18 @@ function moodie_sync_pilot_test_values($cycle,$ids) {
             (string)$order->get_shipping_city(),(string)$order->get_shipping_state(),
             (string)$order->get_shipping_postcode(),(string)$order->get_shipping_country());
     }
-    if (count($found)!==count($ids)) throw new RuntimeException('One or more selected test orders are not in this cycle. Nothing exported.');
+    if ($strict && count($found)!==count($ids)) throw new RuntimeException('One or more selected test orders are not in this cycle. Nothing exported.');
     return $values;
 }
-function moodie_sync_pilot_export_test($o,$ids) {
-    $values=moodie_sync_pilot_test_values($o['cycle'],$ids);
+function moodie_sync_pilot_export_test($o,$ids,$strict=true) {
+    $values=moodie_sync_pilot_test_values($o['cycle'],$ids,$strict);
     $id=$o['sheet_id'];
     $title='Pilot Orders '.$o['cycle'];
     $range=rawurlencode("'".$title."'!A1:J101");
     $token=moodie_sync_pilot_token($o['key_path']);
     $meta=moodie_sync_pilot_req($id,$token,'GET','?fields=spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))');
     $found=false;
+    $existing=array();
     foreach (($meta['sheets']??array()) as $sheet) {
         $prop=$sheet['properties']??array();
         if (($prop['title']??'')!==$title) continue;
@@ -187,7 +189,9 @@ function moodie_sync_pilot_export_test($o,$ids) {
             'gridProperties'=>array('rowCount'=>101,'columnCount'=>10,'frozenRowCount'=>1)))))
     ));
     // Recheck eligibility immediately before writing. Do not send stale order data.
-    if (moodie_sync_pilot_test_values($o['cycle'],$ids)!==$values) throw new RuntimeException('Selected test orders changed. Retry the preview.');
+    if (moodie_sync_pilot_test_values($o['cycle'],$ids,$strict)!==$values) throw new RuntimeException('Selected test orders changed. Retry the preview.');
+    // An unchanged, read-verified snapshot does not need another write.
+    if ($found && $existing===$values) return count($values)-1;
     // Replace the entire bounded snapshot in one RAW write; empty strings remove old rows.
     $padded=array_pad($values,101,array_fill(0,10,''));
     moodie_sync_pilot_req($id,$token,'PUT','/values/'.$range.'?valueInputOption=RAW',array('values'=>$padded));
@@ -197,6 +201,121 @@ function moodie_sync_pilot_export_test($o,$ids) {
     }
     return count($values)-1;
 }
+// Automatic local pilot is opt-in for explicit order IDs and one cycle only.
+function moodie_sync_pilot_auto_config() {
+    $a=get_option('moodie_sync_pilot_auto_config',array());
+    return is_array($a)?$a:array();
+}
+function moodie_sync_pilot_auto_status() {
+    $s=get_option('moodie_sync_pilot_auto_status',array());
+    return is_array($s)?$s:array();
+}
+function moodie_sync_pilot_auto_active($a) {
+    return moodie_sync_pilot_local() && !empty($a['enabled']) && (int)($a['expires']??0)>time();
+}
+function moodie_sync_pilot_lock($callback) {
+    global $wpdb;
+    $key='moodie_order_sync_'.md5(home_url());
+    $locked=$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,0)',$key));
+    if ((string)$locked!=='1') throw new RuntimeException('Another synchronization is in progress or the database lock is unavailable. Try again.');
+    try { return $callback(); }
+    finally { $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)',$key)); }
+}
+function moodie_sync_pilot_clear_events() {
+    wp_clear_scheduled_hook('moodie_sync_pilot_auto_tick');
+    wp_clear_scheduled_hook('moodie_sync_pilot_auto_soon');
+}
+function moodie_sync_pilot_stop_auto($reason='Stopped by administrator.') {
+    $a=moodie_sync_pilot_auto_config();
+    $a['enabled']=false;
+    update_option('moodie_sync_pilot_auto_config',$a,false);
+    moodie_sync_pilot_clear_events();
+    $s=moodie_sync_pilot_auto_status();
+    $s['message']=$reason;
+    update_option('moodie_sync_pilot_auto_status',$s,false);
+}
+add_filter('cron_schedules',function($s) {
+    $s['moodie_sync_five_minutes']=array('interval'=>300,'display'=>'Moodie test order reconciliation every five minutes');
+    return $s;
+});
+function moodie_sync_pilot_auto_enable($o,$ids) {
+    if (!moodie_sync_pilot_local()) throw new RuntimeException('Automatic pilot is local only.');
+    $rows=moodie_sync_pilot_rows($o['cycle']);
+    $members=array_map(function($r){return (int)$r['order_id'];},$rows);
+    // Enroll only known local Test Payment orders belonging to this cycle.
+    // A cancelled test order can be enrolled; it will not be included in the snapshot.
+    foreach ($ids as $id) {
+        $order=wc_get_order($id);
+        if (!in_array($id,$members,true) || !$order || !$order->get_payment_method() ||
+            $order->get_payment_method_title()!=='Test Payment') {
+            throw new RuntimeException('Order #'.$id.' is not a known local test order in this cycle.');
+        }
+    }
+    $a=array('enabled'=>true,'sheet_id'=>$o['sheet_id'],'key_path'=>$o['key_path'],
+        'cycle'=>$o['cycle'],'ids'=>$ids,'expires'=>time()+DAY_IN_SECONDS);
+    // Create the initial verified snapshot before turning on background synchronization.
+    $n=moodie_sync_pilot_export_test($a,$ids,false);
+    moodie_sync_pilot_clear_events();
+    $scheduled=wp_schedule_event(time()+300,'moodie_sync_five_minutes','moodie_sync_pilot_auto_tick',array(),true);
+    if (is_wp_error($scheduled) || !$scheduled) {
+        moodie_sync_pilot_stop_auto('Could not schedule automatic checks. Initial snapshot was written; automatic sync is disabled.');
+        throw new RuntimeException('Initial test snapshot verified, but automatic scheduling failed. Automatic sync is disabled.');
+    }
+    update_option('moodie_sync_pilot_auto_config',$a,false);
+    update_option('moodie_sync_pilot_auto_status',array('ok'=>true,'message'=>'Initial automatic-pilot snapshot verified.',
+        'last_attempt'=>time(),'verified_at'=>time(),'count'=>$n),false);
+    return $n;
+}
+function moodie_sync_pilot_auto_run() {
+    return moodie_sync_pilot_lock(function(){
+        $a=moodie_sync_pilot_auto_config();
+        if (!moodie_sync_pilot_auto_active($a)) {
+            if (!empty($a['enabled'])) moodie_sync_pilot_stop_auto('Pilot expired or is no longer on the local test site.');
+            return null;
+        }
+        $s=moodie_sync_pilot_auto_status();
+        $s['last_attempt']=time();
+        try {
+            $n=moodie_sync_pilot_export_test($a,$a['ids'],false);
+            $s=array('ok'=>true,'message'=>'Automatic test snapshot verified.','count'=>$n,
+                'last_attempt'=>time(),'verified_at'=>time());
+            update_option('moodie_sync_pilot_auto_status',$s,false);
+            return $n;
+        } catch (Throwable $e) {
+            $s['ok']=false;
+            $s['message']='Automatic sync failed; the spreadsheet may be stale. '.($e instanceof RuntimeException?$e->getMessage():'Unexpected error.');
+            update_option('moodie_sync_pilot_auto_status',$s,false);
+            throw new RuntimeException($s['message']);
+        }
+    });
+}
+function moodie_sync_pilot_cron() {
+    try {moodie_sync_pilot_auto_run();} catch (Throwable $e) {
+        // Do not expose order data or break unrelated WordPress scheduled actions.
+    }
+}
+add_action('moodie_sync_pilot_auto_tick','moodie_sync_pilot_cron');
+add_action('moodie_sync_pilot_auto_soon','moodie_sync_pilot_cron');
+function moodie_sync_pilot_queue_change($id) {
+    $a=moodie_sync_pilot_auto_config();
+    if (!moodie_sync_pilot_auto_active($a) || !in_array((int)$id,$a['ids']??array(),true)) return;
+    // Debounce edits; no network request is performed in checkout or the order-save hook.
+    if (!wp_next_scheduled('moodie_sync_pilot_auto_soon')) {
+        wp_schedule_single_event(time()+15,'moodie_sync_pilot_auto_soon');
+    }
+}
+add_action('woocommerce_after_order_object_save',function($order) {
+    if (is_object($order) && method_exists($order,'get_id')) moodie_sync_pilot_queue_change($order->get_id());
+},100,1);
+add_action('woocommerce_order_status_changed',function($id) {
+    moodie_sync_pilot_queue_change($id);
+},100,1);
+add_action('woocommerce_order_refunded',function($id) {
+    moodie_sync_pilot_queue_change($id);
+},100,1);
+register_deactivation_hook(__FILE__,function(){
+    moodie_sync_pilot_stop_auto('Plugin deactivated; automatic pilot disabled.');
+});
 add_action('admin_menu',function(){
     add_submenu_page('woocommerce','Moodie Order Sync','Moodie Order Sync','manage_options','moodie-order-sync-pilot','moodie_sync_pilot_admin');
 });
@@ -208,7 +327,7 @@ function moodie_sync_pilot_admin() {
         delete_transient('moodie_sync_pilot_notice_'.get_current_user_id());
         echo '<div class="notice notice-'.($notice['ok']?'success':'error').'"><p>'.esc_html($notice['text']).'</p></div>';
     }
-    echo '<div class="wrap"><h1>Moodie Order Sync — test export pilot</h1><p>Local pilot only. No live orders are exported. No checkout or fulfillment changes.</p>';
+    echo '<div class="wrap"><h1>Moodie Order Sync — automatic test pilot</h1><p>Local pilot only. No live orders are exported. No checkout or fulfillment changes.</p>';
     echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
     wp_nonce_field('moodie_sync_pilot_action');
     echo '<input type="hidden" name="action" value="moodie_sync_pilot_action"><table class="form-table">';
@@ -221,6 +340,19 @@ function moodie_sync_pilot_admin() {
         echo '<p><label for="test_ids">Test order IDs (comma-separated)</label><br><input id="test_ids" name="test_ids" class="regular-text" maxlength="1200" placeholder="Enter test order IDs"></p>';
         echo '<p><label><input type="checkbox" name="confirm_test" value="1"> I confirm these are test orders with test addresses, and authorize writing their addresses to my private spreadsheet.</label></p>';
         echo '<p><button class="button button-primary" name="mode" value="export_test">Export selected test orders</button></p>';
+        $a=moodie_sync_pilot_auto_config();$status=moodie_sync_pilot_auto_status();
+        $active=moodie_sync_pilot_auto_active($a);
+        echo '<hr><h2>Automatic test synchronization</h2><p>Use the cutoff, IDs and confirmation above to authorize a 24-hour local test. The pilot automatically reconciles only these approved order IDs after changes and every five minutes when WordPress scheduled tasks run. It removes cancelled, ineligible or missing orders from its snapshot. No live orders are exported.</p>';
+        echo '<p><strong>Status:</strong> '.($active?'Enabled (local test only)':'Disabled').'</p>';
+        if (!empty($a['cycle'])) echo '<p><strong>Approved cycle:</strong> '.esc_html($a['cycle']).' · <strong>Order IDs:</strong> '.esc_html(implode(', ',$a['ids']??array())).'</p>';
+        if ($active) echo '<p><strong>Expires (site time):</strong> '.esc_html(wp_date('M j, Y g:i A',(int)$a['expires'])).'</p>';
+        if (!empty($status['message'])) echo '<p><strong>Last result:</strong> '.esc_html($status['message']).'</p>';
+        if (isset($status['count'])) echo '<p><strong>Last verified eligible orders:</strong> '.esc_html((string)$status['count']).'</p>';
+        if (!empty($status['verified_at'])) echo '<p><strong>Last verified (site time):</strong> '.esc_html(wp_date('M j, Y g:i:s A',(int)$status['verified_at'])).'</p>';
+        if ($active && (!isset($status['ok']) || !$status['ok'] || time()-(int)($status['verified_at']??0)>900)) echo '<p class="notice notice-warning" style="padding:8px">The snapshot may be stale. Do not rely on it until synchronization is verified.</p>';
+        echo '<p><button class="button button-primary" name="mode" value="auto_enable">'.($active?'Update approved test IDs / restart 24 hours':'Enable automatic test sync').'</button> ';
+        if ($active) echo '<button class="button" name="mode" value="auto_now">Run sync now</button> <button class="button" name="mode" value="auto_disable">Disable automatic sync</button>';
+        echo '</p><p class="description">LocalWP must be running. Scheduled jobs may wait for a site visit; this is not a production dispatch or guaranteed instant sync.</p>';
     }
     echo '</form></div>';
 }
@@ -247,12 +379,31 @@ add_action('admin_post_moodie_sync_pilot_action',function(){
         } elseif ($mode==='export_test') {
             if (!moodie_sync_pilot_local() || ($_POST['confirm_test']??'')!=='1') throw new RuntimeException('Confirm local test-address export first.');
             $ids=moodie_sync_pilot_test_ids(isset($_POST['test_ids'])&&is_string($_POST['test_ids'])?wp_unslash($_POST['test_ids']):'');
-            $count=moodie_sync_pilot_export_test($o,$ids);
+            $count=moodie_sync_pilot_lock(function() use($o,$ids) {
+                $a=moodie_sync_pilot_auto_config();
+                if (moodie_sync_pilot_auto_active($a) && $a['sheet_id']===$o['sheet_id'] && $a['cycle']===$o['cycle']) {
+                    throw new RuntimeException('Automatic sync owns this test snapshot. Use Run sync now or disable it first.');
+                }
+                return moodie_sync_pilot_export_test($o,$ids);
+            });
             $notice=array('ok'=>true,'text'=>sprintf('Verified %d selected test order(s) in Pilot Orders %s. No live orders, names, emails, phone numbers or access codes exported.',$count,$o['cycle']));
+        } elseif ($mode==='auto_enable') {
+            if (!moodie_sync_pilot_local() || ($_POST['confirm_test']??'')!=='1') throw new RuntimeException('Confirm the selected local test addresses first.');
+            $ids=moodie_sync_pilot_test_ids(isset($_POST['test_ids'])&&is_string($_POST['test_ids'])?wp_unslash($_POST['test_ids']):'');
+            $count=moodie_sync_pilot_lock(function()use($o,$ids){return moodie_sync_pilot_auto_enable($o,$ids);});
+            $notice=array('ok'=>true,'text'=>sprintf('Automatic test sync enabled for 24 hours. %d eligible approved test order(s) verified.',$count));
+        } elseif ($mode==='auto_now') {
+            $count=moodie_sync_pilot_auto_run();
+            if ($count===null) throw new RuntimeException('Automatic test sync is not enabled.');
+            $notice=array('ok'=>true,'text'=>sprintf('Automatic test snapshot verified: %d eligible approved order(s).',$count));
+        } elseif ($mode==='auto_disable') {
+            moodie_sync_pilot_lock(function(){moodie_sync_pilot_stop_auto();});
+            $notice=array('ok'=>true,'text'=>'Automatic test sync disabled. Existing test snapshot retained.');
         } else throw new RuntimeException('Unknown action.');
     } catch (RuntimeException $e) { $notice['text']=$e->getMessage(); }
       catch (Throwable $e) { $notice['text']='Unexpected pilot error. If exporting, check the pilot tab before retrying.'; }
     set_transient('moodie_sync_pilot_notice_'.get_current_user_id(),$notice,60);
     wp_safe_redirect(admin_url('admin.php?page=moodie-order-sync-pilot')); exit;
 });
+
 
