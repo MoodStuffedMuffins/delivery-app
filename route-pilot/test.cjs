@@ -59,3 +59,22 @@ assert.equal(reads,1);
 assert.throws(()=>ctx.planRoute({source:'sheet',monday:'2027-01-11',fingerprint:'stale'}),/changed or were not loaded/);
 assert.equal(reads,2);
 console.log('Test snapshot, read-only request, ownership, stale snapshot and order mapping checks passed.');
+
+let fakeAddresses = {};
+ctx.Maps={newGeocoder:()=>({setRegion:()=>({geocode:a=>fakeAddresses[a]||{status:'OK',results:[{geometry:{location:{lat:32,lng:-96},location_type:'ROOFTOP'}}]}})})};
+fakeAddresses['bad stop']={status:'OK',results:[{geometry:{location:{lat:32,lng:-96},location_type:'APPROXIMATE'}}]};
+fakeAddresses['bad origin']={status:'ZERO_RESULTS',results:[]};
+assert.throws(()=>ctx.validateLocations_('bad origin','good return',['bad stop'],[{orderId:'123',navigationAddress:'bad stop'}]),err=>err.message.includes('Departure address')&&err.message.includes('Order #123')&&err.message.includes('approximate')&&err.message.includes('No route optimization attempt used'));
+assert.equal(ctx.validateLocations_('good origin','good origin',['good stop'],null).stops.length,1);
+// Route-level quota regression: a failed geocode increments validation only.
+ctx.Utilities.parseDate=(v)=>new Date(v.replace(' ','T')+':00Z');
+ctx.Utilities.formatDate=(d,tz,pattern)=>pattern==='yyyy-MM-dd'?d.toISOString().slice(0,10):d.toISOString().slice(0,16).replace('T',' ');
+const propWrites={};ctx.PropertiesService={getScriptProperties:()=>({getProperty:k=>props[k]||propWrites[k],setProperty:(k,v)=>{propWrites[k]=v;}})};
+ctx.LockService={getScriptLock:()=>({tryLock:()=>true,releaseLock:()=>{}})};
+const future='2099-01-05';
+assert.equal(new Date(future+'T00:00:00Z').getUTCDay(),1);
+const input={source:'manual',monday:future,origin:'good origin',addresses:'bad stop',serviceMinutes:5,monStart:'09:00',monEnd:'17:00',tueStart:'09:00',tueEnd:'17:00'};
+assert.throws(()=>ctx.planRoute(input),/Manual stop #1/);
+assert.ok(Object.keys(propWrites).some(k=>k.startsWith('PILOT_ADDRESS_CHECKS_')));
+assert.ok(!Object.keys(propWrites).some(k=>k.startsWith('PILOT_RUNS_')));
+console.log('Specific failed-address labels and independent validation quota checks passed.');
