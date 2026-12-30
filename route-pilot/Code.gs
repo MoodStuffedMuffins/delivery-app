@@ -86,6 +86,9 @@ function planRoute(input) {
     const shipments=addresses.map((address,i)=>({label:'stop-'+i,penaltyCost:100000,deliveries:[{arrivalLocation:coordinate_(address),duration:(minutes*60)+'s'}]}));
     const monday=normalize_(optimize_(project,shipments,[mon]),addresses,[mon]);
     if(!monday.unassigned.length)return monday;
-    return normalize_(optimize_(project,shipments,[mon,Object.assign({},tue,{fixedCost:100})]),addresses,[mon,tue]);
+    // Strong per-stop Tuesday weighting: favor serving every stop, then Monday, then travel cost.
+    // These are solver weights only, not prices or billing charges.
+    const overflowShipments=shipments.map(s=>Object.assign({},s,{penaltyCost:10000000,costsPerVehicle:[0,10000]}));
+    return normalize_(optimize_(project,overflowShipments,[mon,Object.assign({},tue,{fixedCost:100})]),addresses,[mon,tue]);
   } finally {lock.releaseLock();}
 }
