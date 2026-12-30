@@ -9,3 +9,53 @@ assert.throws(()=>ctx.normalize_({routes:[{vehicleIndex:3,visits:[{}]}]},['A'],[
 assert.equal(ctx.datePlus_('2027-01-04',1),'2027-01-05');
 assert.throws(()=>ctx.datePlus_('2027-02-30',0));
 console.log('Route response and date checks passed.');
+
+
+const crypto=require('crypto');
+const header=['Mode','Cutoff Tuesday','Order ID','DUOs','Street Address','Address 2','City','State','ZIP Code','Country'];
+const row=['TEST ONLY','2027-01-05','123',2,'100 Example Way','Unit 4','Example City','TX','75001','US'];
+assert.equal(ctx.cutoffForMonday_('2027-01-11'),'2027-01-05');
+assert.throws(()=>ctx.cutoffForMonday_('2027-01-12'),/Monday/);
+const orders=ctx.parsePilotRows_([header,row], '2027-01-05');
+assert.equal(orders[0].orderId,'123');
+assert.equal(orders[0].duos,2);
+assert.ok(orders[0].address.includes('Unit 4'));
+assert.ok(!orders[0].navigationAddress.includes('Unit 4'));
+const withMetadata=ctx.normalize_({routes:[{visits:[{}]}]},[orders[0].address],[{label:'Monday'}],orders);
+assert.equal(withMetadata.routes[0].stops[0].orderId,'123');
+assert.equal(withMetadata.routes[0].stops[0].duos,2);
+assert.equal(ctx.normalize_({routes:[]},[orders[0].address],[{label:'Monday'}],orders).unassigned[0].orderId,'123');
+for (const bad of [
+ [header,row,row], [header,['LIVE',...row.slice(1)]],
+ [header,[row[0],'2027-01-12',...row.slice(2)]],
+ [header,[...row.slice(0,3),0,...row.slice(4)]],
+ [header,[...row.slice(0,8),'badZIP',row[9]]],
+ [header,[...row.slice(0,3),true,...row.slice(4)]],
+ [header], [['Wrong header'],row]
+]) assert.throws(()=>ctx.parsePilotRows_(bad,'2027-01-05'));
+let actor='owner@example.com',reads=0;
+const props={OWNER_EMAIL:'owner@example.com',CLOUD_PROJECT_ID:'example-project',DELIVERY_SPREADSHEET_ID:'example_sheet_id_123456'};
+ctx.PropertiesService={getScriptProperties:()=>({getProperty:k=>props[k]})};
+ctx.Session={getActiveUser:()=>({getEmail:()=>actor})};
+ctx.ScriptApp={getOAuthToken:()=>'fake-token'};
+ctx.Utilities={DigestAlgorithm:{SHA_256:'sha256'},Charset:{UTF_8:'utf8'},
+ computeDigest:(algorithm,input)=>crypto.createHash(algorithm).update(input).digest(),
+ base64EncodeWebSafe:bytes=>Buffer.from(bytes).toString('base64url')};
+ctx.UrlFetchApp={fetch:(url,options)=>{
+ reads++;
+ assert.ok(url.includes('sheets.googleapis.com'));
+ assert.ok(decodeURIComponent(url).includes("'Pilot Orders 2027-01-05'!A1:J101"));
+ assert.equal(options.method,'get');
+ return {getResponseCode:()=>200,getContentText:()=>JSON.stringify({values:[header,row]})};
+}};
+actor='other@example.com';
+assert.throws(()=>ctx.loadPilotOrders('2027-01-11'),/Private driver access/);
+assert.equal(reads,0);
+actor='owner@example.com';
+const snapshot=ctx.loadPilotOrders('2027-01-11');
+assert.equal(snapshot.duos,2);
+assert.equal(snapshot.orders.length,1);
+assert.equal(reads,1);
+assert.throws(()=>ctx.planRoute({source:'sheet',monday:'2027-01-11',fingerprint:'stale'}),/changed or were not loaded/);
+assert.equal(reads,2);
+console.log('Test snapshot, read-only request, ownership, stale snapshot and order mapping checks passed.');
