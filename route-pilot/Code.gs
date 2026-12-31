@@ -191,6 +191,19 @@ function writeSavedRoute_(record) {
 }
 function savePilotRoute(candidateId) {
   requireOwner_();
+  // Exercise the same RPC and owner-only property store without changing a route
+  // or calling Google routing/geocoding. Use a unique, isolated probe key.
+  if(candidateId==='storage-check')return savedRouteLock_(()=>{
+    const props=PropertiesService.getUserProperties(),key='MOODIE_SAVE_PROBE_'+Utilities.getUuid();
+    const sample=JSON.stringify({mode:'TEST ONLY',probe:true});
+    const encoded=Utilities.base64EncodeWebSafe(sample,Utilities.Charset.UTF_8);
+    try {
+      props.setProperty(key,encoded);
+      const decoded=Utilities.newBlob(Utilities.base64DecodeWebSafe(props.getProperty(key))).getDataAsString('UTF-8');
+      if(decoded!==sample)throw new Error('Storage check could not verify the saved value.');
+      return {storageChecked:true};
+    }finally{props.deleteProperty(key);}
+  });
   if(!/^[a-f0-9-]{36}$/i.test(String(candidateId||'')))throw new Error('Calculate a test route before saving.');
   return savedRouteLock_(()=>{
     const cache=CacheService.getUserCache(),key='moodie_candidate_'+candidateId,raw=cache.get(key);
@@ -219,6 +232,20 @@ function clearSavedPilotRoute() {
     for(const key of Object.keys(props.getProperties()))if(key.startsWith(SAVED_ROUTE_PREFIX))props.deleteProperty(key);
     return true;
   });
+}
+// Called only while planRoute holds its script lock. An explicit opt-in saves
+// a complete, revalidated route in the already-working optimization RPC.
+function finishPilotPlan_(plan,date,fingerprint,saveAfterCalculation) {
+  if(!saveAfterCalculation||plan.unassigned.length||!plan.count)return candidate_(plan,date,fingerprint);
+  const record={mode:'TEST ONLY',monday:date,fingerprint:fingerprint,calculatedAt:new Date().toISOString(),plan:plan};
+  try {
+    routeUsable_(record);
+    record.savedAt=new Date().toISOString();
+    writeSavedRoute_(record);
+    return Object.assign({},plan,{monday:date,savedAt:record.savedAt});
+  }catch(e){
+    return Object.assign({},candidate_(plan,date,fingerprint),{saveError:'Route calculated but not confirmed saved: '+e.message});
+  }
 }
 function planRoute(input) {
   requireOwner_();
@@ -262,12 +289,12 @@ function planRoute(input) {
     if(!Number.isSafeInteger(n)||n<0||n>=3)throw new Error('Address validation passed, but daily pilot planning limit reached (3 runs).');
     props.setProperty(key,String(n+1));
     const monday=normalize_(optimize_(project,shipments,[mon]),addresses,[mon],orders);
-    if(!monday.unassigned.length)return orders?candidate_(monday,date,snapshotFingerprint):monday;
+    if(!monday.unassigned.length)return orders?finishPilotPlan_(monday,date,snapshotFingerprint,input.saveAfterCalculation===true):monday;
     // Strong per-stop Tuesday weighting: favor serving every stop, then Monday, then travel cost.
     // These are solver weights only, not prices or billing charges.
     const overflowShipments=shipments.map(s=>Object.assign({},s,{penaltyCost:10000000,costsPerVehicle:[0,10000]}));
     const result=normalize_(optimize_(project,overflowShipments,[mon,Object.assign({},tue,{fixedCost:100})]),addresses,[mon,tue],orders);
-    return orders?candidate_(result,date,snapshotFingerprint):result;
+    return orders?finishPilotPlan_(result,date,snapshotFingerprint,input.saveAfterCalculation===true):result;
   } finally {lock.releaseLock();}
 }
 
