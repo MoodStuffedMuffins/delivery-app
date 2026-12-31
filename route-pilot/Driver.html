@@ -38,7 +38,7 @@ function controls(){
  $('autoSaveLabel').hidden=!sheet;$('autoSave').disabled=busy||!sheet;
  const save=$('saveRoute');if(save)save.disabled=busy||!candidateId;
  document.querySelectorAll('.delivery-actions button').forEach(button=>button.disabled=busy||button.dataset.awaitPhoto==='true');
- document.querySelectorAll('.delivery-proof input,.test-notifications select,.test-notifications input,.test-notifications button').forEach(input=>input.disabled=busy);
+ document.querySelectorAll('.delivery-proof input,.test-notifications select,.test-notifications input,.test-notifications button,.auto-notifications button').forEach(input=>input.disabled=busy);
 }
 function invalidate(){
  loaded=null;candidateId=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
@@ -115,7 +115,7 @@ function formatDeliveryTime(value){
 }
 function changeDelivery(data,stop,state,action,photo){
  if(busy)return;
- if(action==='deliver'&&(!photo||!window.confirm('Save this private test photo and mark order #'+stop.orderId+' delivered?')))return;
+ if(action==='deliver'&&(!photo||!window.confirm('Save this private test photo and mark order #'+stop.orderId+' delivered?'+(data.automation&&data.automation.active?' A test confirmation with the photo will be submitted to your owner account.':''))))return;
  if(action==='reset'&&!window.confirm('Reset the test delivery status? Any existing proof photo remains in private Drive.'))return;
  busy=true;controls();$('status').textContent=action==='deliver'?'Uploading and verifying private test photo…':'Saving test delivery status…';
  let settled=false;
@@ -126,11 +126,50 @@ function changeDelivery(data,stop,state,action,photo){
    $('results').replaceChildren();failure(error);$('status').textContent+=' Load saved route before retrying.';$('status').scrollIntoView({block:'start'});return;
   }
   showPlan(result,stop.orderId);
-  $('status').textContent='Test delivery status saved. No customer message or WooCommerce update sent.';
+  $('status').textContent='Test delivery status saved. '+(result.automation&&result.automation.active?'Check the notification results on this stop. Only owner test emails may be sent.':'No automatic test email sent.')+' No WooCommerce update sent.';
  }
  try{
   google.script.run.withSuccessHandler(result=>finish(result,null)).withFailureHandler(error=>finish(null,error)).updatePilotDelivery({routeVersion:data.routeVersion,orderId:stop.orderId,expectedRevision:state.revision,action:action,photoBase64:action==='deliver'?photo:null});
  }catch(error){finish(null,error);}
+}
+function autoRequest(data,action,day){
+ if(busy)return;
+ const prompt=action==='enable'?'Enable automatic TEST notifications for this saved route for 24 hours? All emails go only to your configured owner account.':action==='disable'?'Disable automatic test notifications?':'Start the '+day+' TEST route and send on-the-way emails for eligible stops to your owner account?';
+ if(!window.confirm(prompt))return;
+ busy=true;controls();$('status').textContent='Updating test notification automation…';
+ let settled=false;
+ const timer=setTimeout(()=>finish(null,new Error('Request not confirmed. Load the saved route to check its notification results.')),90000);
+ function finish(result,error){
+  if(settled)return;settled=true;clearTimeout(timer);
+  if(error){failure(error);$('status').scrollIntoView({block:'start'});return;}
+  showPlan(result);$('status').textContent='Test notification settings updated. Review the notification receipts below.';
+ }
+ try{
+  const run=google.script.run.withSuccessHandler(result=>finish(result,null)).withFailureHandler(error=>finish(null,error));
+  if(action==='start')run.startPilotDeliveryDay({routeVersion:data.routeVersion,day:day,confirm:true});
+  else run.configurePilotAutomation({routeVersion:data.routeVersion,enabled:action==='enable',confirm:true});
+ }catch(error){finish(null,error);}
+}
+function autoPanel(data){
+ const a=data.automation||{},section=el('section',null,'auto-notifications');
+ section.append(el('h2','Automatic test notifications'),el('p','TEST ONLY · Driver actions send simulated emails only to the owner account. No real customers or WooCommerce updates.','muted'));
+ section.append(el('strong',a.active?'Enabled for this saved route':'Disabled'));
+ if(a.active&&a.expiresAt)section.append(el('p','Expires '+formatDeliveryTime(a.expiresAt),'muted'));
+ const button=el('button',a.active?'Disable test automation':'Enable test automation (24 hours)',a.active?'':'secondary');button.type='button';button.addEventListener('click',()=>autoRequest(data,a.active?'disable':'enable'));section.append(button);
+ return section;
+}
+function notificationReceipts(data,stop){
+ const a=data.automation||{},receipts=a.receipts||{},panel=el('div',null,'delivery-progress');
+ const items=[['on_way','On the way'],['approaching','Almost there'],['delivered','Delivered with photo']];
+ if(!a.active&&!items.some(x=>receipts[stop.orderId+':'+x[0]]))return null;
+ panel.append(el('strong','Automatic test emails'));
+ items.forEach(([key,label])=>{
+  const entry=receipts[stop.orderId+':'+key];
+  const status=!entry?'Not sent':entry.status==='sent'?'Submitted':entry.status==='attempted'?'Unconfirmed attempt':'Not confirmed';
+  panel.append(el('div',label+': '+status,entry&&entry.status!=='sent'?'warn':'muted'));
+  if(entry&&entry.message)panel.append(el('div',entry.message,'muted'));
+ });
+ return panel;
 }
 function notificationPanel(data){
  const section=el('section',null,'test-notifications'),details=el('details'),summary=el('summary','Test customer notifications');
@@ -174,11 +213,19 @@ function showPlan(data,focusOrder){
   const overview=el('section');overview.append(el('h2','Delivery progress'),el('p','TEST ONLY · No live customer notifications or WooCommerce updates.','muted'));
   const progress=el('div',null,'delivery-progress'),bar=el('progress');bar.max=states.length;bar.value=done;bar.setAttribute('aria-label','Delivered stops');
   progress.append(el('strong',done+' of '+states.length+' stops delivered'),bar,el('div',(states.length-done)+' remaining · '+issues+' issue(s)','muted'));overview.append(progress);results.append(overview);
+  if(data.automation)results.append(autoPanel(data));
   if(Array.isArray(data.notificationTemplates)&&data.notificationTemplates.length)results.append(notificationPanel(data));
  }
  for(const r of data.routes){
   const box=el('section');box.append(el('h2',r.day+' · '+r.stops.length+' stops'));
   if(data.deliveryProgress){const done=r.stops.filter(s=>data.deliveryProgress[s.orderId].status==='delivered').length;box.append(el('p',done+' of '+r.stops.length+' delivered','muted'));}
+  if(data.automation&&data.automation.active){
+   const started=data.automation.days&&data.automation.days[r.day];
+   if(started)box.append(el('p',r.day+' test route started · '+formatDeliveryTime(started.startedAt),'muted'));
+   else{
+    const wrapper=el('div',null,'auto-notifications'),startDay=el('button','Start '+r.day+' test route','secondary');startDay.type='button';startDay.addEventListener('click',()=>autoRequest(data,'start',r.day));wrapper.append(startDay);box.append(wrapper);
+   }
+  }
   const minutes=r.duration?Math.round(parseFloat(r.duration)/60):null;
   box.append(el('p',(r.meters/1609.344).toFixed(1)+' mi'+(minutes!==null?' · '+Math.floor(minutes/60)+'h '+minutes%60+'m total':''),'muted'));
   r.stops.forEach((s,i)=>{
@@ -193,7 +240,7 @@ function showPlan(data,focusOrder){
     const actions=el('div',null,'delivery-actions');
     let photo=null;
     function addAction(label,action,cls){const button=el('button',label,cls);button.type='button';button.addEventListener('click',()=>changeDelivery(data,s,state,action,photo&&photo.base64));actions.append(button);return button;}
-    if(state.status==='pending'||state.status==='issue')addAction('Start delivery','start','secondary wide');
+    if(state.status==='pending'||state.status==='issue')addAction(data.automation&&data.automation.active?'Head to this stop · Send test alert':'Start delivery','start','secondary wide');
     if(state.status!=='delivered'){
      const panel=el('div',null,'delivery-proof'),label=el('label','Take delivery photo (TEST ONLY)');label.htmlFor='proof-'+s.orderId;
      const input=el('input');input.id=label.htmlFor;input.type='file';input.accept='image/*';input.setAttribute('capture','environment');
@@ -219,6 +266,7 @@ function showPlan(data,focusOrder){
      addAction('Reset test status','reset','outline wide');
     }
     stop.append(actions);
+    const receipts=notificationReceipts(data,s);if(receipts)stop.append(receipts);
    }
    box.append(stop);
   });results.append(box);
