@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Moodie Order Sync — Connection Pilot
- * Description: Private Google Sheets connection, eligibility preview, optional scheduled local test-order snapshots, and read-only fulfillment receipt preview.
- * Version: 0.4.0
+ * Description: Private Google Sheets connection, eligibility preview, optional scheduled local test-order snapshots, and controlled local test fulfillment completion.
+ * Version: 0.5.0
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: Mood Stuffed Muffins
@@ -327,7 +327,7 @@ function moodie_sync_pilot_admin() {
         delete_transient('moodie_sync_pilot_notice_'.get_current_user_id());
         echo '<div class="notice notice-'.($notice['ok']?'success':'error').'"><p>'.esc_html($notice['text']).'</p></div>';
     }
-    echo '<div class="wrap"><h1>Moodie Order Sync — local test pilot</h1><p>Local pilot only. No live orders are exported. No checkout or fulfillment changes.</p>';
+    echo '<div class="wrap"><h1>Moodie Order Sync — local test pilot</h1><p>Local pilot only. No live orders are exported. Test fulfillment is explicit and local only.</p>';
     echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
     wp_nonce_field('moodie_sync_pilot_action');
     echo '<input type="hidden" name="action" value="moodie_sync_pilot_action"><table class="form-table">';
@@ -466,7 +466,7 @@ function moodie_sync_pilot_receipt_digest($cycle,$row) {
     if (!is_string($json)) throw new RuntimeException('Local order digest could not be calculated.');
     return moodie_sync_pilot_b64(hash('sha256',$json,true));
 }
-function moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids) {
+function moodie_sync_pilot_fulfillment_receipts($o,$receipt_id,$cycle) {
     if (!moodie_sync_pilot_local()) throw new RuntimeException('Fulfillment preview is local test only.');
     if (!mo_ops_valid_date($cycle)) throw new RuntimeException('Choose a valid cutoff Tuesday.');
     if ($receipt_id===$o['sheet_id']) throw new RuntimeException('Use the separate fulfillment receipt spreadsheet, not the order snapshot.');
@@ -475,7 +475,10 @@ function moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids) {
     $token=moodie_sync_pilot_token($o['key_path'],true);
     $range=rawurlencode("'Test Receipts'!A1:J101");
     $read=moodie_sync_pilot_req($receipt_id,$token,'GET','/values/'.$range.'?valueRenderOption=UNFORMATTED_VALUE');
-    $receipts=moodie_sync_pilot_receipt_parse($read['values']??array(),$cycle,time());
+    return moodie_sync_pilot_receipt_parse($read['values']??array(),$cycle,time());
+}
+function moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids) {
+    $receipts=moodie_sync_pilot_fulfillment_receipts($o,$receipt_id,$cycle);
     $local=moodie_sync_pilot_test_values($cycle,$ids,false);
     $eligible=array();
     foreach (array_slice($local,1) as $row) $eligible[(string)$row[2]]=$row;
@@ -492,6 +495,55 @@ function moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids) {
     }
     return array('matched'=>$matched,'selected'=>count($ids),'unselected'=>count(array_diff(array_keys($receipts),$ids)),'rows'=>$results);
 }
+// Suppress standard WooCommerce completion email only for a marked local test
+// order, including deferred transactional email. Extensions may use other hooks.
+add_filter('woocommerce_email_enabled_customer_completed_order',function($enabled,$object,$email=null){
+    if (!moodie_sync_pilot_local() || !is_object($object) || !method_exists($object,'get_meta') || !method_exists($object,'get_payment_method_title')) return $enabled;
+    if ($object->get_payment_method_title()==='Test Payment' &&
+        preg_match('/^[A-Za-z0-9_-]{43}$/D',(string)$object->get_meta('_moodie_test_fulfillment_receipt_id'))) return false;
+    return $enabled;
+},999,3);
+function moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids) {
+    if (!moodie_sync_pilot_local() || count($ids)!==1) throw new RuntimeException('This completion pilot accepts exactly one explicitly selected local test order.');
+    $id=(int)$ids[0];
+    $receipts=moodie_sync_pilot_fulfillment_receipts($o,$receipt_id,$cycle);
+    $receipt=$receipts[(string)$id]??null;
+    if (!$receipt) throw new RuntimeException('No valid recent receipt for the selected order.');
+    $order=wc_get_order($id);
+    if (!$order || $order->get_payment_method_title()!=='Test Payment' || !$order->get_payment_method()) throw new RuntimeException('Selected order is not a local Test Payment order.');
+    $marker=(string)$order->get_meta('_moodie_test_fulfillment_receipt_id');
+    if ($marker!=='') {
+        if (hash_equals($marker,$receipt[8]) && $order->get_status()==='completed') {
+            return 'Test order #'.$id.' already completed with this receipt. No duplicate status update made.';
+        }
+        throw new RuntimeException('This test order has a prior fulfillment attempt or different receipt. Inspect the order status and notes before retrying.');
+    }
+    // Strict local eligibility and exact digest before mutation.
+    $local=moodie_sync_pilot_test_values($cycle,$ids,true);
+    if (count($local)!==2 || $local[1][3]!==$receipt[3] ||
+        !hash_equals($receipt[7],moodie_sync_pilot_receipt_digest($cycle,$local[1]))) throw new RuntimeException('Local order no longer matches the verified receipt. Nothing completed.');
+    $order=wc_get_order($id);
+    if (!$order || $order->get_status()!=='processing' || $order->get_payment_method_title()!=='Test Payment' || !$order->get_payment_method() ||
+        (string)$order->get_meta('_moodie_test_fulfillment_receipt_id')!=='') throw new RuntimeException('Local order changed before completion. Nothing completed.');
+    // Persist intent before triggering status hooks; fail closed on uncertain outcome.
+    $order->update_meta_data('_moodie_test_fulfillment_receipt_id',$receipt[8]);
+    $order->update_meta_data('_moodie_test_fulfillment_delivered_utc',$receipt[5]);
+    $order->update_meta_data('_moodie_test_fulfillment_phase','attempted');
+    $order->save_meta_data();
+    $order=wc_get_order($id);
+    if (!$order || $order->get_status()!=='processing' || !hash_equals($receipt[8],(string)$order->get_meta('_moodie_test_fulfillment_receipt_id'))) throw new RuntimeException('Receipt marker or status not verified. Inspect the test order before retrying.');
+    $local=moodie_sync_pilot_test_values($cycle,$ids,true);
+    if (count($local)!==2 || $local[1][3]!==$receipt[3] || !hash_equals($receipt[7],moodie_sync_pilot_receipt_digest($cycle,$local[1]))) throw new RuntimeException('Local order changed after saving the receipt marker. Inspect before retrying.');
+    $order=wc_get_order($id);
+    if (!$order || $order->get_status()!=='processing' || $order->get_payment_method_title()!=='Test Payment' ||
+        !hash_equals($receipt[8],(string)$order->get_meta('_moodie_test_fulfillment_receipt_id'))) throw new RuntimeException('Order changed before the completion request.');
+    $updated=$order->update_status('completed','Moodie TEST fulfillment: verified driver receipt. Standard completed-order email suppressed.',false);
+    $after=wc_get_order($id);
+    if (!$updated || !$after || $after->get_status()!=='completed' || !hash_equals($receipt[8],(string)$after->get_meta('_moodie_test_fulfillment_receipt_id'))) throw new RuntimeException('Completion not confirmed. Inspect the order status before retrying; no automatic repeat.');
+    $after->update_meta_data('_moodie_test_fulfillment_phase','applied');
+    $after->save_meta_data();
+    return 'Test order #'.$id.' completed from the verified driver receipt. Standard WooCommerce completion email suppressed.';
+}
 function moodie_sync_pilot_fulfillment_admin($o) {
     $config=get_option('moodie_sync_pilot_fulfillment_config',array());
     if (!is_array($config)) $config=array();
@@ -500,14 +552,16 @@ function moodie_sync_pilot_fulfillment_admin($o) {
         delete_transient('moodie_sync_pilot_fulfillment_result_'.get_current_user_id());
         echo '<div class="notice notice-'.(!empty($result['ok'])?'success':'warning').'"><p>'.esc_html($result['message']).'</p></div>';
     }
-    echo '<hr><h2>Fulfillment receipt preview (local test only)</h2><p>Read-only validation against WooCommerce. Requires the separate private Test Receipts spreadsheet shared Viewer-only with the existing service account. No orders are completed or emails sent.</p>';
+    echo '<hr><h2>Fulfillment receipt preview & completion (local test only)</h2><p>Read-only validation or explicitly confirmed completion of one eligible local Test Payment order. Requires the separate private Test Receipts spreadsheet shared Viewer-only with the existing service account.</p>';
     echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
     wp_nonce_field('moodie_sync_pilot_fulfillment_action');
     echo '<input type="hidden" name="action" value="moodie_sync_pilot_fulfillment_action">';
     echo '<table class="form-table"><tr><th><label for="receipt_sheet_id">Receipt spreadsheet ID</label></th><td><input class="regular-text" id="receipt_sheet_id" name="receipt_sheet_id" required value="'.esc_attr($config['receipt_sheet_id']??'').'"><p class="description">Use the ID from the separate Moodie TEST Fulfillment Receipts spreadsheet.</p></td></tr>';
     echo '<tr><th><label for="receipt_cycle">Cutoff Tuesday</label></th><td><input type="date" id="receipt_cycle" name="receipt_cycle" required value="'.esc_attr($config['cycle']??($o['cycle']??'')).'"></td></tr>';
     echo '<tr><th><label for="receipt_ids">Explicit local test order IDs</label></th><td><input id="receipt_ids" name="receipt_ids" class="regular-text" maxlength="1200" required value="'.esc_attr(implode(', ',$config['ids']??array())).'"></td></tr></table>';
-    echo '<p><button class="button button-primary" type="submit">Read and validate test receipts</button></p></form>';
+    echo '<p><button class="button button-secondary" type="submit" name="fulfillment_mode" value="preview">Read and validate test receipts</button></p>';
+    echo '<p><label><input type="checkbox" name="confirm_completion" value="1"> I authorize completing the single selected local Test Payment order using the verified receipt. I understand this changes its status and removes it from the active delivery snapshot.</label></p>';
+    echo '<p><button class="button button-primary" type="submit" name="fulfillment_mode" value="complete">Complete verified test order</button></p></form>';
     if (!empty($result['rows'])) {
         echo '<table class="widefat striped"><thead><tr><th>Order</th><th>Preview result</th></tr></thead><tbody>';
         foreach ($result['rows'] as $row) echo '<tr><td>#'.esc_html((string)$row['id']).'</td><td>'.esc_html($row['result']).'</td></tr>';
@@ -525,11 +579,18 @@ add_action('admin_post_moodie_sync_pilot_fulfillment_action',function(){
         if (!preg_match('/^[A-Za-z0-9_-]{15,150}$/D',$receipt_id) || empty($o['key_path']) || empty($o['sheet_id'])) throw new RuntimeException('Configure the original connection and enter a valid separate receipt spreadsheet ID.');
         $ids=moodie_sync_pilot_test_ids(isset($_POST['receipt_ids'])&&is_string($_POST['receipt_ids'])?wp_unslash($_POST['receipt_ids']):'');
         update_option('moodie_sync_pilot_fulfillment_config',array('receipt_sheet_id'=>$receipt_id,'cycle'=>$cycle,'ids'=>$ids),false);
-        $preview=moodie_sync_pilot_lock(function()use($o,$receipt_id,$cycle,$ids){return moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids);});
-        $result=array('ok'=>$preview['matched']===$preview['selected'],'rows'=>$preview['rows'],
-            'message'=>sprintf('Read-only fulfillment preview: %d of %d selected test order(s) matched; %d unselected receipt(s) ignored. No WooCommerce orders changed.',$preview['matched'],$preview['selected'],$preview['unselected']));
+        $mode=isset($_POST['fulfillment_mode'])&&is_string($_POST['fulfillment_mode'])?sanitize_key(wp_unslash($_POST['fulfillment_mode'])):'preview';
+        if ($mode==='complete') {
+            if (($_POST['confirm_completion']??'')!=='1') throw new RuntimeException('Explicit local test completion confirmation required.');
+            $message=moodie_sync_pilot_lock(function()use($o,$receipt_id,$cycle,$ids){return moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids);});
+            $result=array('ok'=>true,'message'=>$message);
+        } elseif ($mode==='preview') {
+            $preview=moodie_sync_pilot_lock(function()use($o,$receipt_id,$cycle,$ids){return moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids);});
+            $result=array('ok'=>$preview['matched']===$preview['selected'],'rows'=>$preview['rows'],
+                'message'=>sprintf('Read-only fulfillment preview: %d of %d selected test order(s) matched; %d unselected receipt(s) ignored. No WooCommerce orders changed.',$preview['matched'],$preview['selected'],$preview['unselected']));
+        } else throw new RuntimeException('Unknown fulfillment action.');
     } catch (RuntimeException $e) { $result['message']=$e->getMessage(); }
-      catch (Throwable $e) { $result['message']='Unexpected receipt preview error. No WooCommerce orders changed.'; }
+      catch (Throwable $e) { $result['message']='Unexpected fulfillment error. If completing, inspect the local order status before retrying.'; }
     set_transient('moodie_sync_pilot_fulfillment_result_'.get_current_user_id(),$result,120);
     wp_safe_redirect(admin_url('admin.php?page=moodie-order-sync-pilot'));exit;
 });
