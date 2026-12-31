@@ -133,6 +133,93 @@ function normalize_(response,addresses,vehicles,orders) {
   }
   return {routes:routes,unassigned:addresses.map((a,i)=>orders?orders[i]:a).filter((a,i)=>!seen.has(i)),count:addresses.length};
 }
+// One explicitly saved test route, scoped to the signed-in owner.
+const SAVED_ROUTE_PREFIX='MOODIE_SAVED_ROUTE_';
+function savedRouteLock_(fn) {
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(1000))throw new Error('Another route operation is in progress. Try again.');
+  try{return fn();}finally{lock.releaseLock();}
+}
+function routeUsable_(record) {
+  if(!record||record.mode!=='TEST ONLY'||!record.plan||record.plan.unassigned.length||!record.plan.count)throw new Error('Only a complete test route can be saved.');
+  if(Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd')>=datePlus_(record.monday,2))throw new Error('The saved delivery window has ended. Calculate a new test route.');
+  const current=pilotSnapshot_(record.monday);
+  if(current.fingerprint!==record.fingerprint)throw new Error('The order snapshot changed. This saved route cannot be used. Load the current test orders and calculate a new route.');
+}
+function candidate_(plan,date,fingerprint) {
+  if(plan.unassigned.length||!plan.count) return plan;
+  const id=Utilities.getUuid();
+  const record={mode:'TEST ONLY',monday:date,fingerprint:fingerprint,calculatedAt:new Date().toISOString(),plan:plan};
+  try {
+    CacheService.getUserCache().put('moodie_candidate_'+id,JSON.stringify(record),1800);
+    return Object.assign({},plan,{candidateId:id,monday:date});
+  }catch(e){return Object.assign({},plan,{saveUnavailable:true,monday:date});}
+}
+function readSavedRoute_() {
+  const props=PropertiesService.getUserProperties(),raw=props.getProperty(SAVED_ROUTE_PREFIX+'INDEX');
+  if(!raw)return null;
+  try {
+    const index=JSON.parse(raw);
+    if(!/^[a-f0-9-]{36}$/i.test(index.id)||!Number.isInteger(index.parts)||index.parts<1||index.parts>12)throw new Error('Bad index');
+    let encoded='';
+    for(let i=0;i<index.parts;i++){
+      const value=props.getProperty(SAVED_ROUTE_PREFIX+index.id+'_'+i);
+      if(!value)throw new Error('Missing route data');
+      encoded+=value;
+    }
+    const record=JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(encoded)).getDataAsString('UTF-8'));
+    if(fingerprint_(record)!==index.digest)throw new Error('Invalid route data');
+    return record;
+  }catch(e){throw new Error('Saved route data could not be verified. Clear it and calculate a new test route.');}
+}
+function writeSavedRoute_(record) {
+  const props=PropertiesService.getUserProperties(),id=Utilities.getUuid();
+  const encoded=Utilities.base64EncodeWebSafe(JSON.stringify(record),Utilities.Charset.UTF_8);
+  const parts=encoded.match(/.{1,6000}/g)||[];
+  if(!parts.length||parts.length>12)throw new Error('Test route is too large to save.');
+  const newProps={};
+  for(let i=0;i<parts.length;i++)newProps[SAVED_ROUTE_PREFIX+id+'_'+i]=parts[i];
+  // Write chunks before moving the index; a failed chunk write cannot replace the previous route.
+  props.setProperties(newProps);
+  for(const k of Object.keys(newProps))if(props.getProperty(k)!==newProps[k])throw new Error('Could not verify saved route data.');
+  props.setProperty(SAVED_ROUTE_PREFIX+'INDEX',JSON.stringify({id:id,parts:parts.length,digest:fingerprint_(record)}));
+  const verified=readSavedRoute_();
+  if(!verified||fingerprint_(verified)!==fingerprint_(record))throw new Error('Could not verify saved route.');
+  for(const key of Object.keys(props.getProperties())){
+    if(key.startsWith(SAVED_ROUTE_PREFIX)&&key!==SAVED_ROUTE_PREFIX+'INDEX'&&!(key in newProps))props.deleteProperty(key);
+  }
+}
+function savePilotRoute(candidateId) {
+  requireOwner_();
+  if(!/^[a-f0-9-]{36}$/i.test(String(candidateId||'')))throw new Error('Calculate a test route before saving.');
+  return savedRouteLock_(()=>{
+    const cache=CacheService.getUserCache(),key='moodie_candidate_'+candidateId,raw=cache.get(key);
+    if(!raw)throw new Error('The calculated route preview expired. Calculate it again before saving.');
+    const record=JSON.parse(raw);
+    routeUsable_(record);
+    record.savedAt=new Date().toISOString();
+    writeSavedRoute_(record);
+    cache.remove(key);
+    return {monday:record.monday,savedAt:record.savedAt,count:record.plan.count};
+  });
+}
+function loadSavedPilotRoute() {
+  requireOwner_();
+  return savedRouteLock_(()=>{
+    const record=readSavedRoute_();
+    if(!record)throw new Error('No saved test route yet. Calculate and save one first.');
+    routeUsable_(record);
+    return Object.assign({},record.plan,{monday:record.monday,savedAt:record.savedAt,restored:true});
+  });
+}
+function clearSavedPilotRoute() {
+  requireOwner_();
+  return savedRouteLock_(()=>{
+    const props=PropertiesService.getUserProperties();
+    for(const key of Object.keys(props.getProperties()))if(key.startsWith(SAVED_ROUTE_PREFIX))props.deleteProperty(key);
+    return true;
+  });
+}
 function planRoute(input) {
   requireOwner_();
   const project=(PropertiesService.getScriptProperties().getProperty('CLOUD_PROJECT_ID')||'').trim();
@@ -142,11 +229,12 @@ function planRoute(input) {
   cutoffForMonday_(date);
   const source=String(input.source||'manual');
   if(!['manual','sheet'].includes(source))throw new Error('Unknown address source.');
-  let orders=null;
+  let orders=null,snapshotFingerprint=null;
   if(source==='sheet') {
     const snapshot=pilotSnapshot_(date);
     if(String(input.fingerprint||'')!==snapshot.fingerprint)throw new Error('Test orders changed or were not loaded. Load test orders again before planning.');
     orders=snapshot.orders;
+    snapshotFingerprint=snapshot.fingerprint;
   }
   const addresses=orders?orders.map(o=>o.address):String(input.addresses||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
   const origin=String(input.origin||'').trim(),destination=String(input.destination||'').trim()||origin;
@@ -174,12 +262,14 @@ function planRoute(input) {
     if(!Number.isSafeInteger(n)||n<0||n>=3)throw new Error('Address validation passed, but daily pilot planning limit reached (3 runs).');
     props.setProperty(key,String(n+1));
     const monday=normalize_(optimize_(project,shipments,[mon]),addresses,[mon],orders);
-    if(!monday.unassigned.length)return monday;
+    if(!monday.unassigned.length)return orders?candidate_(monday,date,snapshotFingerprint):monday;
     // Strong per-stop Tuesday weighting: favor serving every stop, then Monday, then travel cost.
     // These are solver weights only, not prices or billing charges.
     const overflowShipments=shipments.map(s=>Object.assign({},s,{penaltyCost:10000000,costsPerVehicle:[0,10000]}));
-    return normalize_(optimize_(project,overflowShipments,[mon,Object.assign({},tue,{fixedCost:100})]),addresses,[mon,tue],orders);
+    const result=normalize_(optimize_(project,overflowShipments,[mon,Object.assign({},tue,{fixedCost:100})]),addresses,[mon,tue],orders);
+    return orders?candidate_(result,date,snapshotFingerprint):result;
   } finally {lock.releaseLock();}
 }
+
 
 
