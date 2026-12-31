@@ -8,7 +8,7 @@
 </style></head>
 <body><main>
 <header><h1>Moodie Route Planner</h1><p>Plan Monday first. Use Tuesday when needed.</p></header>
-<section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. It will be checked against the current test-order snapshot.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button><button class="secondary" type="button" id="checkSave">Check route saving (no optimization)</button><button class="secondary" type="button" id="checkProof">Check private photo storage</button></section>
+<section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. Active routes are checked against the current test-order snapshot. Fully delivered routes with verified receipts and private proof can reopen as read-only history.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button><button class="secondary" type="button" id="checkSave">Check route saving (no optimization)</button><button class="secondary" type="button" id="checkProof">Check private photo storage</button></section>
 <form id="planner"><h2>Route settings</h2><p class="muted">Private pilot — test addresses only. Test delivery status stays in this planner; proof photos are stored privately in Google Drive. No live orders, messages or WooCommerce status changes.</p>
 <label for="monday">Delivery Monday</label><input id="monday" type="date" required>
 <label for="origin">Departure address</label><input id="origin" required maxlength="300" autocomplete="off" placeholder="Street, city, state, ZIP">
@@ -114,7 +114,7 @@ function formatDeliveryTime(value){
  return new Date(value).toLocaleString('en-US',{timeZone:'America/Chicago',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})+' CT';
 }
 function changeDelivery(data,stop,state,action,photo){
- if(busy)return;
+ if(busy||data.historyOnly)return;
  if(action==='deliver'&&(!photo||!window.confirm('Save this private test photo and mark order #'+stop.orderId+' delivered?'+(data.automation&&data.automation.active?' A test confirmation with the photo will be submitted to your owner account.':''))))return;
  if(action==='reset'&&!window.confirm('Reset the test delivery status? Any existing proof photo remains in private Drive.'))return;
  busy=true;controls();$('status').textContent=action==='deliver'?'Uploading and verifying private test photo…':'Saving test delivery status…';
@@ -133,7 +133,7 @@ function changeDelivery(data,stop,state,action,photo){
  }catch(error){finish(null,error);}
 }
 function autoRequest(data,action,day){
- if(busy)return;
+ if(busy||data.historyOnly)return;
  const prompt=action==='enable'?'Enable automatic TEST notifications for this saved route for 24 hours? All emails go only to your configured owner account.':action==='disable'?'Disable automatic test notifications?':'Start the '+day+' TEST route and send on-the-way emails for eligible stops to your owner account?';
  if(!window.confirm(prompt))return;
  busy=true;controls();$('status').textContent='Updating test notification automation…';
@@ -230,16 +230,18 @@ function notificationPanel(data){
 }
 function showPlan(data,focusOrder){
  busy=false;candidateId=data.candidateId||null;controls();
- $('status').textContent=data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.savedAt?'Route calculated and saved for '+data.monday+'. Load saved route on your phone. Times are estimates.':data.saveError?data.saveError:data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
+ $('status').textContent=data.historyOnly?'Completed test delivery history · '+data.monday+' · Read-only. Published receipts and private proof verified. No optimization run used.':data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.savedAt?'Route calculated and saved for '+data.monday+'. Load saved route on your phone. Times are estimates.':data.saveError?data.saveError:data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
  const results=$('results');results.replaceChildren();
  if(data.routeVersion&&data.deliveryProgress){
   const states=Object.values(data.deliveryProgress),done=states.filter(x=>x.status==='delivered').length,issues=states.filter(x=>x.status==='issue').length;
-  const overview=el('section');overview.append(el('h2','Delivery progress'),el('p','TEST ONLY · No live customer notifications or WooCommerce updates.','muted'));
+  const overview=el('section');overview.append(el('h2',data.historyOnly?'Completed delivery history':'Delivery progress'),el('p',data.historyOnly?'TEST ONLY · Last saved driver records. WooCommerce status is not independently checked here. No delivery actions, emails or receipt publishing are available in history.':'TEST ONLY · No live customer notifications or WooCommerce updates.','muted'));
   const progress=el('div',null,'delivery-progress'),bar=el('progress');bar.max=states.length;bar.value=done;bar.setAttribute('aria-label','Delivered stops');
   progress.append(el('strong',done+' of '+states.length+' stops delivered'),bar,el('div',(states.length-done)+' remaining · '+issues+' issue(s)','muted'));overview.append(progress);results.append(overview);
-  if(data.automation)results.append(autoPanel(data));
-  results.append(fulfillmentPanel(data));
-  if(Array.isArray(data.notificationTemplates)&&data.notificationTemplates.length)results.append(notificationPanel(data));
+  if(!data.historyOnly){
+   if(data.automation)results.append(autoPanel(data));
+   results.append(fulfillmentPanel(data));
+   if(Array.isArray(data.notificationTemplates)&&data.notificationTemplates.length)results.append(notificationPanel(data));
+  }
  }
  for(const r of data.routes){
   const box=el('section');box.append(el('h2',r.day+' · '+r.stops.length+' stops'));
@@ -257,7 +259,7 @@ function showPlan(data,focusOrder){
    const stop=el('div',null,'stop');if(s.orderId)stop.id='stop-'+s.orderId;stop.append(el('strong',(i+1)+'. '+s.address));
    if(s.orderId)stop.append(el('div','Order #'+s.orderId+' · '+s.duos+' DUO(s)','muted'));
    if(s.eta)stop.append(el('div',new Date(s.eta).toLocaleString('en-US',{timeZone:'America/Chicago',hour:'numeric',minute:'2-digit'})+' CT estimated','muted'));
-   const a=el('a','Navigate in Google Maps','nav');a.target='_blank';a.rel='noopener noreferrer';a.href='https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(s.navigationAddress||s.address)+'&travelmode=driving&dir_action=navigate';stop.append(a);
+   if(!data.historyOnly){const a=el('a','Navigate in Google Maps','nav');a.target='_blank';a.rel='noopener noreferrer';a.href='https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(s.navigationAddress||s.address)+'&travelmode=driving&dir_action=navigate';stop.append(a);}
    if(data.routeVersion&&data.deliveryProgress&&s.orderId){
     const state=data.deliveryProgress[s.orderId];
     stop.append(el('div',stateLabels[state.status], 'delivery-state '+state.status));
@@ -266,7 +268,7 @@ function showPlan(data,focusOrder){
     let photo=null;
     function addAction(label,action,cls){const button=el('button',label,cls);button.type='button';button.addEventListener('click',()=>changeDelivery(data,s,state,action,photo&&photo.base64));actions.append(button);return button;}
     if(state.status==='pending'||state.status==='issue')addAction(data.automation&&data.automation.active?'Head to this stop · Send test alert':'Start delivery','start','secondary wide');
-    if(state.status!=='delivered'){
+    if(!data.historyOnly&&state.status!=='delivered'){
      const panel=el('div',null,'delivery-proof'),label=el('label','Take delivery photo (TEST ONLY)');label.htmlFor='proof-'+s.orderId;
      const input=el('input');input.id=label.htmlFor;input.type='file';input.accept='image/*';input.setAttribute('capture','environment');
      const preview=el('img');preview.alt='Review your test delivery photo';preview.hidden=true;
@@ -288,9 +290,9 @@ function showPlan(data,focusOrder){
      if(state.proof&&/^[A-Za-z0-9_-]{10,200}$/.test(state.proof.fileId)){
       const proofLink=el('a','View private proof photo','nav');proofLink.target='_blank';proofLink.rel='noopener noreferrer';proofLink.href='https://drive.google.com/file/d/'+encodeURIComponent(state.proof.fileId)+'/view';stop.append(proofLink);
      }else stop.append(el('p','No proof photo — delivered before the photo pilot.','muted'));
-     addAction('Reset test status','reset','outline wide');
+     if(!data.historyOnly)addAction('Reset test status','reset','outline wide');
     }
-    stop.append(actions);
+    if(!data.historyOnly)stop.append(actions);
     const receipts=notificationReceipts(data,s);if(receipts)stop.append(receipts);
    }
    box.append(stop);
