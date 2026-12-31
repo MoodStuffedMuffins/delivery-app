@@ -189,6 +189,59 @@ function writeSavedRoute_(record) {
     if(key.startsWith(SAVED_ROUTE_PREFIX)&&key!==SAVED_ROUTE_PREFIX+'INDEX'&&!(key in newProps))props.deleteProperty(key);
   }
 }
+// Pilot delivery state lives with the saved owner-only route, not in WooCommerce.
+const DELIVERY_STATES=['pending','out_for_delivery','delivered','issue'];
+function routeVersion_(record) {
+  return record.routeId||fingerprint_([record.monday,record.fingerprint,record.savedAt]);
+}
+function deliveryState_(record,id) {
+  const entry=(record.deliveryProgress||{})[id];
+  return entry||{status:'pending',updatedAt:null,revision:0};
+}
+function savedRouteView_(record,restored) {
+  const progress={};
+  for(const route of record.plan.routes)for(const stop of route.stops) {
+    progress[stop.orderId]=deliveryState_(record,stop.orderId);
+  }
+  return Object.assign({},record.plan,{monday:record.monday,savedAt:record.savedAt,restored:restored===true,routeVersion:routeVersion_(record),deliveryProgress:progress});
+}
+function checkPreviousProgress_(record) {
+  const old=readSavedRoute_();
+  if(!old)return;
+  const same=old.monday===record.monday&&old.fingerprint===record.fingerprint;
+  const progress=old.deliveryProgress||{};
+  if(!same&&Object.keys(progress).length)throw new Error('The previous test route has delivery progress. Clear it explicitly before replacing it with a different order snapshot.');
+  if(same)record.deliveryProgress=progress;
+}
+function replaceSavedRoute_(record) {
+  checkPreviousProgress_(record);
+  record.savedAt=new Date().toISOString();
+  record.routeId=Utilities.getUuid();
+  writeSavedRoute_(record);
+  return savedRouteView_(record,false);
+}
+function updatePilotDelivery(input) {
+  requireOwner_();
+  if(!input||typeof input!=='object'||!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<0)throw new Error('Missing delivery status revision. Reload the saved route.');
+  const id=String(input.orderId||''),action=String(input.action||'');
+  if(!/^[1-9][0-9]{0,9}$/.test(id)||!['start','deliver','issue','reset'].includes(action))throw new Error('Invalid test delivery action.');
+  return savedRouteLock_(()=>{
+    const record=readSavedRoute_();
+    if(!record||input.routeVersion!==routeVersion_(record))throw new Error('The saved route was replaced. Load the current saved route.');
+    routeUsable_(record);
+    if(!record.plan.routes.some(route=>route.stops.some(stop=>stop.orderId===id)))throw new Error('Order not found in the verified saved route.');
+    const previous=deliveryState_(record,id);
+    if(previous.revision!==input.expectedRevision)throw new Error('This order was updated on another device. Reload the saved route.');
+    const next={start:'out_for_delivery',deliver:'delivered',issue:'issue',reset:'pending'}[action];
+    const allowed={pending:['start','deliver','issue'],out_for_delivery:['deliver','issue','reset'],issue:['start','deliver','reset'],delivered:['reset']};
+    if(!DELIVERY_STATES.includes(previous.status)||!allowed[previous.status].includes(action))throw new Error('This test delivery action is not available for the current status.');
+    const timestamp=new Date().toISOString();
+    record.deliveryProgress=record.deliveryProgress||{};
+    record.deliveryProgress[id]={status:next,updatedAt:timestamp,revision:previous.revision+1};
+    writeSavedRoute_(record);
+    return savedRouteView_(record,true);
+  });
+}
 function savePilotRoute(candidateId) {
   requireOwner_();
   // Exercise the same RPC and owner-only property store without changing a route
@@ -210,10 +263,9 @@ function savePilotRoute(candidateId) {
     if(!raw)throw new Error('The calculated route preview expired. Calculate it again before saving.');
     const record=JSON.parse(raw);
     routeUsable_(record);
-    record.savedAt=new Date().toISOString();
-    writeSavedRoute_(record);
+    const view=replaceSavedRoute_(record);
     cache.remove(key);
-    return {monday:record.monday,savedAt:record.savedAt,count:record.plan.count};
+    return view;
   });
 }
 function loadSavedPilotRoute() {
@@ -222,7 +274,7 @@ function loadSavedPilotRoute() {
     const record=readSavedRoute_();
     if(!record)throw new Error('No saved test route yet. Calculate and save one first.');
     routeUsable_(record);
-    return Object.assign({},record.plan,{monday:record.monday,savedAt:record.savedAt,restored:true});
+    return savedRouteView_(record,true);
   });
 }
 function clearSavedPilotRoute() {
@@ -240,9 +292,7 @@ function finishPilotPlan_(plan,date,fingerprint,saveAfterCalculation) {
   const record={mode:'TEST ONLY',monday:date,fingerprint:fingerprint,calculatedAt:new Date().toISOString(),plan:plan};
   try {
     routeUsable_(record);
-    record.savedAt=new Date().toISOString();
-    writeSavedRoute_(record);
-    return Object.assign({},plan,{monday:date,savedAt:record.savedAt});
+    return replaceSavedRoute_(record);
   }catch(e){
     return Object.assign({},candidate_(plan,date,fingerprint),{saveError:'Route calculated but not confirmed saved: '+e.message});
   }
@@ -274,6 +324,7 @@ function planRoute(input) {
   try {
     const props=PropertiesService.getScriptProperties(),day=Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd');
     const key='PILOT_RUNS_'+day,n=Number(props.getProperty(key)||0);
+    if(orders&&input.saveAfterCalculation===true)checkPreviousProgress_({monday:date,fingerprint:snapshotFingerprint});
     // Validate delivery hours before any paid routing or geocoding work.
     const mon=shift_(date,input.monStart,input.monEnd,null,null,'Monday');
     const tue=shift_(datePlus_(date,1),input.tueStart,input.tueEnd,null,null,'Tuesday');
