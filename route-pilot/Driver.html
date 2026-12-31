@@ -9,6 +9,9 @@
 <body><main>
 <header><h1>Moodie Route Planner</h1><p>Plan Monday first. Use Tuesday when needed.</p></header>
 <section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. Active routes are checked against the current test-order snapshot. Fully delivered routes with verified receipts and private proof can reopen as read-only history.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button><button class="secondary" type="button" id="checkSave">Check route saving (no optimization)</button><button class="secondary" type="button" id="checkProof">Check private photo storage</button></section>
+<section id="historySearch"><h2>Delivery history</h2><p class="muted">Search private archived test routes independently of your current route. Search both fields to narrow results, or leave both blank for recent records.</p>
+<div class="pair"><div><label for="historyMonday">Delivery Monday (optional)</label><input type="date" id="historyMonday"></div><div><label for="historyOrder">Order number (optional)</label><input id="historyOrder" inputmode="numeric" maxlength="10" placeholder="69"></div></div>
+<button class="secondary" type="button" id="searchHistory">Search delivery history</button><div id="historyResults" role="status" aria-live="polite" class="import-preview"></div></section>
 <form id="planner"><h2>Route settings</h2><p class="muted">Private pilot — test addresses only. Test delivery status stays in this planner; proof photos are stored privately in Google Drive. No live orders, messages or WooCommerce status changes.</p>
 <label for="monday">Delivery Monday</label><input id="monday" type="date" required>
 <label for="origin">Departure address</label><input id="origin" required maxlength="300" autocomplete="off" placeholder="Street, city, state, ZIP">
@@ -36,6 +39,7 @@ function controls(){
  $('submit').disabled=busy||(sheet&&!loaded);
  $('restore').disabled=busy;$('clearSaved').disabled=busy;$('checkSave').disabled=busy;$('checkProof').disabled=busy;
  $('autoSaveLabel').hidden=!sheet;$('autoSave').disabled=busy||!sheet;
+ document.querySelectorAll('#historySearch button,#historySearch input,.archive-action').forEach(input=>input.disabled=busy);
  const save=$('saveRoute');if(save)save.disabled=busy||!candidateId;
  document.querySelectorAll('.delivery-actions button').forEach(button=>button.disabled=busy||button.dataset.awaitPhoto==='true');
  document.querySelectorAll('.delivery-proof input,.test-notifications select,.test-notifications input,.test-notifications button,.auto-notifications button,.fulfillment-test button').forEach(input=>input.disabled=busy||input.dataset.awaitProof==='true');
@@ -228,15 +232,68 @@ function notificationPanel(data){
  });
  details.append(orderLabel,order,eventLabel,event,preview,attachLabel,send,result);section.append(details);update();return section;
 }
+function runHistoryRequest(method,args,success,onError){
+ if(busy)return;
+ busy=true;controls();
+ let settled=false;
+ const timer=setTimeout(()=>finish(null,new Error('History request not confirmed. Search history before retrying.')),120000);
+ function finish(data,error){
+  if(settled)return;settled=true;clearTimeout(timer);busy=false;controls();
+  if(error){if(onError)onError(error);else failure(error);return;}
+  success(data);
+ }
+ try{
+  const runner=google.script.run.withSuccessHandler(data=>finish(data,null)).withFailureHandler(error=>finish(null,error));
+  if(method==='archive')runner.archivePilotHistory(args);
+  else if(method==='search')runner.searchPilotHistory(args);
+  else runner.loadPilotArchive(args);
+ }catch(error){finish(null,error);}
+}
+function archiveCurrentHistory(data){
+ if(busy||!data.historyOnly||data.archived)return;
+ if(!window.confirm('Archive this fully delivered TEST route in private Google Drive? The current saved route and proof photos will remain unchanged.'))return;
+ $('status').textContent='Verifying and archiving completed test delivery history…';
+ runHistoryRequest('archive',{routeVersion:data.routeVersion,confirm:true},showPlan);
+}
+function searchHistory(filters,append){
+ if(busy)return;
+ const panel=$('historyResults');
+ if(!append)panel.replaceChildren();
+ const loading=el('p','Searching private delivery history…','muted');panel.append(loading);
+ runHistoryRequest('search',filters,result=>{
+  loading.remove();
+  if(!result.records.length&&!append)panel.append(el('p','No archived test routes match.','muted'));
+  for(const record of result.records){
+   const item=el('div',null,'stop');
+   item.append(el('strong','Delivery week '+record.monday),el('p',record.orderIds.map(id=>'#'+id).join(', '),'muted'));
+   const open=el('button','View archived route','secondary');open.type='button';
+   open.addEventListener('click',()=>{
+    if(busy)return;
+    $('status').textContent='Opening and verifying private archive…';
+    runHistoryRequest('load',record.archiveId,showPlan);
+   });item.append(open);panel.append(item);
+  }
+  if(result.nextPageToken){
+   const next=el('button','More results','secondary');next.type='button';next.addEventListener('click',()=>{if(!busy){next.remove();searchHistory(Object.assign({},filters,{pageToken:result.nextPageToken}),true);}});panel.append(next);
+  }
+  controls();
+ },error=>{loading.remove();panel.append(el('p',error.message||String(error),'warn'));});
+}
+$('searchHistory').addEventListener('click',()=>searchHistory({monday:$('historyMonday').value,orderId:$('historyOrder').value},false));
 function showPlan(data,focusOrder){
  busy=false;candidateId=data.candidateId||null;controls();
- $('status').textContent=data.historyOnly?'Completed test delivery history · '+data.monday+' · Read-only. Published receipts and private proof verified. No optimization run used.':data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.savedAt?'Route calculated and saved for '+data.monday+'. Load saved route on your phone. Times are estimates.':data.saveError?data.saveError:data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
+ $('status').textContent=data.archived?'Archived test delivery history · '+data.monday+' · Read-only. Archive and private proof verified. No optimization run used.':data.historyOnly?'Completed test delivery history · '+data.monday+' · Read-only. Published receipts and private proof verified. No optimization run used.':data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.savedAt?'Route calculated and saved for '+data.monday+'. Load saved route on your phone. Times are estimates.':data.saveError?data.saveError:data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
  const results=$('results');results.replaceChildren();
  if(data.routeVersion&&data.deliveryProgress){
   const states=Object.values(data.deliveryProgress),done=states.filter(x=>x.status==='delivered').length,issues=states.filter(x=>x.status==='issue').length;
   const overview=el('section');overview.append(el('h2',data.historyOnly?'Completed delivery history':'Delivery progress'),el('p',data.historyOnly?'TEST ONLY · Last saved driver records. WooCommerce status is not independently checked here. No delivery actions, emails or receipt publishing are available in history.':'TEST ONLY · No live customer notifications or WooCommerce updates.','muted'));
   const progress=el('div',null,'delivery-progress'),bar=el('progress');bar.max=states.length;bar.value=done;bar.setAttribute('aria-label','Delivered stops');
-  progress.append(el('strong',done+' of '+states.length+' stops delivered'),bar,el('div',(states.length-done)+' remaining · '+issues+' issue(s)','muted'));overview.append(progress);results.append(overview);
+  progress.append(el('strong',done+' of '+states.length+' stops delivered'),bar,el('div',(states.length-done)+' remaining · '+issues+' issue(s)','muted'));overview.append(progress);
+  if(data.historyOnly){
+   if(data.archived)overview.append(el('p','Private archive saved and verified · '+formatDeliveryTime(data.archivedAt),'muted'));
+   else{const archive=el('button','Archive completed test route','secondary archive-action');archive.type='button';archive.addEventListener('click',()=>archiveCurrentHistory(data));overview.append(archive,el('p','Keeps this record independently of the last saved route.','muted'));}
+  }
+  results.append(overview);
   if(!data.historyOnly){
    if(data.automation)results.append(autoPanel(data));
    results.append(fulfillmentPanel(data));
@@ -319,7 +376,7 @@ $('restore').addEventListener('click',()=>{
  google.script.run.withSuccessHandler(showPlan).withFailureHandler(failure).loadSavedPilotRoute();
 });
 $('clearSaved').addEventListener('click',()=>{
- if(busy||!window.confirm('Clear the saved test route AND its test delivery progress? Existing private Drive photos will remain.'))return;
+ if(busy||!window.confirm('Clear the saved test route AND its test delivery progress? Verified archived copies and private Drive photos remain. If not archived, the route record will be lost.'))return;
  busy=true;candidateId=null;controls();$('results').replaceChildren();$('status').textContent='Clearing saved route…';
  google.script.run.withSuccessHandler(()=>{busy=false;controls();$('status').textContent='Saved test route cleared.';}).withFailureHandler(failure).clearSavedPilotRoute();
 });
