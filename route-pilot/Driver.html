@@ -38,7 +38,7 @@ function controls(){
  $('autoSaveLabel').hidden=!sheet;$('autoSave').disabled=busy||!sheet;
  const save=$('saveRoute');if(save)save.disabled=busy||!candidateId;
  document.querySelectorAll('.delivery-actions button').forEach(button=>button.disabled=busy||button.dataset.awaitPhoto==='true');
- document.querySelectorAll('.delivery-proof input,.test-notifications select,.test-notifications input,.test-notifications button,.auto-notifications button').forEach(input=>input.disabled=busy);
+ document.querySelectorAll('.delivery-proof input,.test-notifications select,.test-notifications input,.test-notifications button,.auto-notifications button,.fulfillment-test button').forEach(input=>input.disabled=busy||input.dataset.awaitProof==='true');
 }
 function invalidate(){
  loaded=null;candidateId=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
@@ -171,6 +171,30 @@ function notificationReceipts(data,stop){
  });
  return panel;
 }
+function fulfillmentPanel(data){
+ const section=el('section',null,'fulfillment-test'),result=el('div',null,'test-email-result');
+ section.append(el('h2','Fulfillment receipt test'),el('p','Publish verified completed test stops to a separate restricted receipt spreadsheet. No WooCommerce status change yet.','muted'));
+ const send=el('button','Publish delivered test receipts','secondary');send.type='button';
+ const count=Object.values(data.deliveryProgress||{}).filter(s=>s.status==='delivered'&&s.proof).length;
+ if(!count){send.disabled=true;send.dataset.awaitProof='true';}
+ section.append(el('p',count+' delivered stop(s) with proof','muted'),send,result);result.setAttribute('role','status');
+ send.addEventListener('click',()=>{
+  if(busy||!count||!window.confirm('Publish TEST fulfillment receipts to a private spreadsheet? No WooCommerce status changes will be made.'))return;
+  busy=true;controls();result.textContent='Verifying photos and publishing test receipts…';
+  let settled=false;
+  const timer=setTimeout(()=>finish(null,new Error('Publication not confirmed. Check your Drive before retrying.')),90000);
+  function finish(response,error){
+   if(settled)return;settled=true;clearTimeout(timer);busy=false;controls();
+   if(error){result.textContent=error.message||String(error);return;}
+   result.replaceChildren(el('p','Verified '+response.count+' test fulfillment receipt(s). No WooCommerce changes made.'));
+   if(/^[A-Za-z0-9_-]{10,200}$/.test(response.spreadsheetId)){
+    const link=el('a','Open private receipt spreadsheet','nav');link.href='https://docs.google.com/spreadsheets/d/'+encodeURIComponent(response.spreadsheetId)+'/edit';link.target='_blank';link.rel='noopener noreferrer';result.append(link);
+   }
+  }
+  try{google.script.run.withSuccessHandler(response=>finish(response,null)).withFailureHandler(error=>finish(null,error)).publishPilotFulfillment({routeVersion:data.routeVersion,confirm:true});}catch(error){finish(null,error);}
+ });
+ return section;
+}
 function notificationPanel(data){
  const section=el('section',null,'test-notifications'),details=el('details'),summary=el('summary','Test customer notifications');
  details.append(summary,el('p','Send simulated delivery emails only to your configured Mood Muffins account. No customer address is used.','muted'));
@@ -214,6 +238,7 @@ function showPlan(data,focusOrder){
   const progress=el('div',null,'delivery-progress'),bar=el('progress');bar.max=states.length;bar.value=done;bar.setAttribute('aria-label','Delivered stops');
   progress.append(el('strong',done+' of '+states.length+' stops delivered'),bar,el('div',(states.length-done)+' remaining · '+issues+' issue(s)','muted'));overview.append(progress);results.append(overview);
   if(data.automation)results.append(autoPanel(data));
+  results.append(fulfillmentPanel(data));
   if(Array.isArray(data.notificationTemplates)&&data.notificationTemplates.length)results.append(notificationPanel(data));
  }
  for(const r of data.routes){
