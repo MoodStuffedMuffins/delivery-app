@@ -497,3 +497,76 @@ assert.equal(JSON.stringify(propWrites),quotaBefore);
 const driver=fs.readFileSync(__dirname+'/Driver.html','utf8');
 new vm.Script(driver.match(/<script>([\s\S]*?)<\/script>/)[1]);
 console.log('Completed history, receipt mismatch, private sharing, owner checks, read-only mutation gates, expired history and client syntax passed.');
+
+// Independent private archive persists even when active route and receipt sheet
+// are removed. Mock Drive multipart writes, metadata queries and media readback.
+const archiveFetch=ctx.UrlFetchApp.fetch,archiveFolderId='mock_history_folder_id_123';
+let archiveFolderCreated=0,archiveUploads=0,archiveShared=false,archiveFolderShared=false,archiveBytesCorrupted=false;
+const archiveFiles=[];
+const archiveFolderMeta=()=>({id:archiveFolderId,mimeType:'application/vnd.google-apps.folder',ownedByMe:true,shared:archiveFolderShared,trashed:false,appProperties:{moodieKind:'moodie-test-history-v1-folder'}});
+ctx.UrlFetchApp.fetch=(url,opt)=>{
+ if(url.startsWith('https://www.googleapis.com/drive/v3/files?fields=')&&opt.method==='post'){
+  const meta=JSON.parse(opt.payload);
+  assert.equal(meta.name,'Moodie TEST Delivery History');assert.equal(meta.appProperties.moodieKind,'moodie-test-history-v1-folder');
+  archiveFolderCreated++;return driveReply(archiveFolderMeta());
+ }
+ if(url.startsWith('https://www.googleapis.com/drive/v3/files/'+archiveFolderId+'?'))return driveReply(archiveFolderMeta());
+ if(url.startsWith('https://www.googleapis.com/drive/v3/files?q=')&&decodeURIComponent(url).includes(archiveFolderId)){
+  const q=decodeURIComponent(url);
+  const conditions=Array.from(q.matchAll(/key='([^']+)' and value='([^']+)'/g)).map(m=>[m[1],m[2]]);
+  return driveReply({files:archiveFiles.filter(f=>conditions.every(([k,v])=>f.meta.appProperties[k]===v)).map(f=>({...f.meta,shared:archiveShared}))});
+ }
+ if(url.startsWith('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart')){
+  const boundary=opt.contentType.split('boundary=')[1],raw=Buffer.from(opt.payload).toString('utf8');
+  const parts=raw.split('--'+boundary);
+  const meta=JSON.parse(parts[1].split('\r\n\r\n')[1].trim());
+  const body=Buffer.from(parts[2].split('\r\n\r\n')[1].replace(/\r\n$/,''));
+  assert.equal(meta.mimeType,'application/json');assert.deepEqual(meta.parents,[archiveFolderId]);
+  assert.equal(meta.appProperties.order_123,'1');assert.equal(meta.appProperties.monday,'2027-01-11');
+  const file={id:'mock_history_file_'+(++archiveUploads),name:meta.name,mimeType:'application/json',ownedByMe:true,shared:false,trashed:false,parents:[archiveFolderId],size:String(body.length),md5Checksum:crypto.createHash('md5').update(body).digest('hex'),appProperties:meta.appProperties,createdTime:new Date().toISOString()};
+  archiveFiles.push({meta:file,body});return driveReply(file);
+ }
+ const hit=archiveFiles.find(f=>url.startsWith('https://www.googleapis.com/drive/v3/files/'+f.meta.id+'?'));
+ if(hit){
+  if(url.endsWith('?alt=media'))return {getResponseCode:()=>200,getContent:()=>Array.from(archiveBytesCorrupted?Buffer.from('corrupted'):hit.body)};
+  return driveReply({...hit.meta,shared:archiveShared});
+ }
+ return archiveFetch(url,opt);
+};
+assert.equal(ctx.searchPilotHistory({}).records.length,0);
+assert.equal(archiveFolderCreated,0);
+const recordToArchive=ctx.readSavedRoute_();
+recordToArchive.automation={enabled:true,expiresAt:new Date(Date.now()+60000).toISOString(),days:{},receipts:{'123:delivered':{status:'sent',at:new Date().toISOString()}}};
+ctx.writeSavedRoute_(recordToArchive);
+const archiveInput={routeVersion:ctx.loadSavedPilotRoute().routeVersion,confirm:true};
+const beforeArchiveIndex=savedStore.MOODIE_SAVED_ROUTE_INDEX;
+actor='intruder@example.com';assert.throws(()=>ctx.archivePilotHistory(archiveInput),/Private driver access/);assert.throws(()=>ctx.searchPilotHistory({}),/Private driver access/);actor='owner@example.com';
+assert.throws(()=>ctx.archivePilotHistory({...archiveInput,confirm:false}),/confirmation/);
+const archived=ctx.archivePilotHistory(archiveInput);
+assert.ok(archived.archived&&archived.historyOnly&&archived.receiptsVerified);
+assert.equal(archived.automation.active,false);
+assert.equal(archived.automation.receipts['123:delivered'].status,'sent');
+assert.equal(archived.deliveryProgress['123'].proof.fileId,proof1.fileId);
+assert.equal(archiveFolderCreated,1);assert.equal(archiveUploads,1);
+assert.equal(savedStore.MOODIE_SAVED_ROUTE_INDEX,beforeArchiveIndex);
+assert.equal(ctx.archivePilotHistory(archiveInput).archiveId,archived.archiveId);
+assert.equal(archiveUploads,1);
+assert.equal(ctx.searchPilotHistory({orderId:'123'}).records[0].archiveId,archived.archiveId);
+assert.equal(ctx.searchPilotHistory({monday:'2027-01-11',orderId:'123'}).records.length,1);
+assert.equal(ctx.searchPilotHistory({orderId:'999'}).records.length,0);
+assert.equal(ctx.searchPilotHistory({monday:'2027-01-18'}).records.length,0);
+assert.throws(()=>ctx.searchPilotHistory({orderId:"123'"}),/valid order/);
+assert.throws(()=>ctx.searchPilotHistory({monday:'2027-01-12'}),/Monday/);
+archiveShared=true;assert.throws(()=>ctx.loadPilotArchive(archived.archiveId),/not verified private/);archiveShared=false;
+archiveFolderShared=true;assert.throws(()=>ctx.searchPilotHistory({}),/not verified private/);archiveFolderShared=false;
+archiveBytesCorrupted=true;assert.throws(()=>ctx.loadPilotArchive(archived.archiveId),/checksum mismatch/);archiveBytesCorrupted=false;
+actor='intruder@example.com';assert.throws(()=>ctx.loadPilotArchive(archived.archiveId),/Private driver access/);actor='owner@example.com';
+ctx.clearSavedPilotRoute();receiptRows=[];
+assert.equal(ctx.readSavedRoute_(),null);
+const recovered=ctx.loadPilotArchive(archived.archiveId);
+assert.equal(recovered.deliveryProgress['123'].status,'delivered');
+assert.equal(recovered.deliveryProgress['123'].proof.fileId,proof1.fileId);
+assert.equal(recovered.archived,true);
+assert.throws(()=>ctx.updatePilotDelivery({routeVersion:recovered.routeVersion,orderId:'123',action:'reset',expectedRevision:4}),/replaced/);
+assert.equal(receiptWrites,2);assert.equal(sentMessages.length,beforeHistoryMails);assert.equal(JSON.stringify(propWrites),quotaBefore);
+console.log('Separate private archive, readback, exact search, idempotent save, proof, sharing, corruption and independence from active route and receipts passed.');
