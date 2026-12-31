@@ -78,3 +78,38 @@ assert.throws(()=>ctx.planRoute(input),/Manual stop #1/);
 assert.ok(Object.keys(propWrites).some(k=>k.startsWith('PILOT_ADDRESS_CHECKS_')));
 assert.ok(!Object.keys(propWrites).some(k=>k.startsWith('PILOT_RUNS_')));
 console.log('Specific failed-address labels and independent validation quota checks passed.');
+
+// Saved-route round trip, account isolation, stale snapshots and explicit clearing.
+const savedStore={},cacheStore={};
+const userProperties={getProperty:k=>savedStore[k]||null,getProperties:()=>({...savedStore}),
+ setProperty:(k,v)=>{savedStore[k]=v;},setProperties:o=>Object.assign(savedStore,o),deleteProperty:k=>{delete savedStore[k];}};
+ctx.PropertiesService.getUserProperties=()=>userProperties;
+ctx.CacheService={getUserCache:()=>({put:(k,v)=>{cacheStore[k]=v;},get:k=>cacheStore[k]||null,remove:k=>{delete cacheStore[k];}})};
+ctx.Utilities.getUuid=()=>crypto.randomUUID();
+ctx.Utilities.base64DecodeWebSafe=s=>Buffer.from(s,'base64url');
+ctx.Utilities.newBlob=b=>({getDataAsString:()=>Buffer.from(b).toString('utf8')});
+ctx.Utilities.formatDate=(d,tz,p)=>p==='yyyy-MM-dd'?'2026-12-31':d.toISOString().slice(0,16).replace('T',' ');
+const current=ctx.loadPilotOrders('2027-01-11');
+const complete=ctx.normalize_({routes:[{visits:[{startTime:'2027-01-11T15:15:00Z'}]}]},[current.orders[0].address],[{label:'Monday'}],current.orders);
+const candidate=ctx.candidate_(complete,'2027-01-11',current.fingerprint);
+assert.ok(candidate.candidateId);
+assert.equal(ctx.readSavedRoute_(),null);
+assert.throws(()=>ctx.savePilotRoute('00000000-0000-0000-0000-000000000000'),/expired/);
+const meta=ctx.savePilotRoute(candidate.candidateId);
+assert.equal(meta.count,1);
+const restored=ctx.loadSavedPilotRoute();
+assert.equal(restored.restored,true);
+assert.equal(restored.routes[0].stops[0].orderId,'123');
+assert.equal(restored.routes[0].stops[0].duos,2);
+assert.ok(Object.keys(savedStore).every(k=>k.startsWith('MOODIE_SAVED_ROUTE_')));
+actor='other@example.com';
+assert.throws(()=>ctx.loadSavedPilotRoute(),/Private driver access/);
+assert.throws(()=>ctx.clearSavedPilotRoute(),/Private driver access/);
+actor='owner@example.com';
+row[4]='200 Example Way';
+assert.throws(()=>ctx.loadSavedPilotRoute(),/snapshot changed/);
+row[4]='100 Example Way';
+assert.equal(ctx.loadSavedPilotRoute().count,1);
+assert.equal(ctx.clearSavedPilotRoute(),true);
+assert.throws(()=>ctx.loadSavedPilotRoute(),/No saved test route/);
+console.log('Saved route persistence, owner checks, stale snapshot rejection and removal passed.');
