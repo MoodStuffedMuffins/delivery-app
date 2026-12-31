@@ -443,6 +443,77 @@ function startPilotDeliveryDay(input) {
   });
 }
 
+// The return-path pilot publishes a private, read-only-for-WooCommerce
+// receipt snapshot. This version never modifies WooCommerce order status.
+const RECEIPT_SHEET_KEY='MOODIE_TEST_FULFILLMENT_SHEET_ID';
+const RECEIPT_TAB='Test Receipts';
+const RECEIPT_HEADERS=['Mode','Cutoff Tuesday','Order ID','DUOs','Status','Delivered UTC','Proof','Order digest','Receipt ID','Published UTC'];
+function receiptSheetsRequest_(suffix,method,payload) {
+  const opts={method:method||'get',headers:{Authorization:'Bearer '+ScriptApp.getOAuthToken()},muteHttpExceptions:true,followRedirects:false};
+  if(payload!==undefined){opts.contentType='application/json';opts.payload=JSON.stringify(payload);}
+  let r;
+  try{r=UrlFetchApp.fetch('https://sheets.googleapis.com/v4/spreadsheets'+suffix,opts);}catch(e){throw new Error('Fulfillment receipt spreadsheet is unavailable.');}
+  const status=r.getResponseCode();
+  if(status<200||status>=300)throw new Error('Fulfillment receipt spreadsheet request failed (HTTP '+status+'). No WooCommerce changes made.');
+  return JSON.parse(r.getContentText());
+}
+function receiptSheetId_() {
+  const props=PropertiesService.getUserProperties();
+  let id=props.getProperty(RECEIPT_SHEET_KEY);
+  if(!id){
+    const created=receiptSheetsRequest_('?fields=spreadsheetId','post',{properties:{title:'Moodie TEST Fulfillment Receipts'},sheets:[{properties:{title:RECEIPT_TAB,gridProperties:{rowCount:101,columnCount:10,frozenRowCount:1}}}]});
+    id=created.spreadsheetId;
+    if(!driveId_(id))throw new Error('Receipt spreadsheet ID could not be verified.');
+    props.setProperty(RECEIPT_SHEET_KEY,id);
+  }
+  if(!driveId_(id))throw new Error('Invalid fulfillment spreadsheet configuration.');
+  const file=driveRequest_('drive/v3/files/'+encodeURIComponent(id)+'?fields='+encodeURIComponent('id,mimeType,ownedByMe,trashed,shared,permissions(type,role,emailAddress)'));
+  if(file.id!==id||file.mimeType!=='application/vnd.google-apps.spreadsheet'||file.ownedByMe!==true||file.trashed!==false)throw new Error('Receipt spreadsheet ownership could not be verified.');
+  if(file.shared!==false){
+    const viewer=(PropertiesService.getScriptProperties().getProperty('FULFILLMENT_VIEWER_EMAIL')||'').trim().toLowerCase();
+    const perms=file.permissions;
+    if(!viewer||!Array.isArray(perms)||!perms.some(p=>p.type==='user'&&p.role==='reader'&&String(p.emailAddress||'').toLowerCase()===viewer)||perms.some(p=>p.role!=='owner'&&(p.type!=='user'||p.role!=='reader'||String(p.emailAddress||'').toLowerCase()!==viewer)))throw new Error('Receipt spreadsheet has unexpected sharing. Keep it restricted or share only with the configured read-only fulfillment service account.');
+  }
+  const meta=receiptSheetsRequest_('/'+encodeURIComponent(id)+'?fields='+encodeURIComponent('spreadsheetId,sheets(properties(title,gridProperties(rowCount,columnCount)))'));
+  const tabs=meta.sheets||[];
+  if(tabs.length!==1||tabs[0].properties.title!==RECEIPT_TAB||tabs[0].properties.gridProperties.rowCount!==101||tabs[0].properties.gridProperties.columnCount!==10)throw new Error('Unexpected receipt spreadsheet structure. Nothing overwritten.');
+  return id;
+}
+function receiptDigest_(cycle,stop) {
+  return fingerprint_([cycle,stop.orderId,stop.duos,stop.address]).replace(/=+$/,'');
+}
+function fulfillmentRows_(record) {
+  const cycle=cutoffForMonday_(record.monday),publishedAt=new Date().toISOString(),rows=[RECEIPT_HEADERS];
+  for(const r of record.plan.routes)for(const stop of r.stops){
+    const state=deliveryState_(record,stop.orderId);
+    if(state.status!=='delivered')continue;
+    if(!state.proof||!state.updatedAt)throw new Error('Delivered order #'+stop.orderId+' has no verified photo. Nothing published.');
+    privateProofAttachment_(state,stop.orderId);
+    const digest=receiptDigest_(cycle,stop);
+    const receipt=fingerprint_([cycle,stop.orderId,digest,state.updatedAt,state.proof.fileId]).replace(/=+$/,'');
+    rows.push(['TEST ONLY',cycle,stop.orderId,stop.duos,'delivered',state.updatedAt,'verified',digest,receipt,publishedAt]);
+  }
+  if(rows.length===1)throw new Error('No delivered test orders with proof to publish.');
+  return rows;
+}
+function publishPilotFulfillment(input) {
+  requireOwner_();
+  if(!input||input.confirm!==true)throw new Error('Explicit test receipt publication confirmation required.');
+  return savedRouteLock_(()=>{
+    const record=checkedSavedRoute_(input);
+    const rows=fulfillmentRows_(record),id=receiptSheetId_(),cycle=cutoffForMonday_(record.monday);
+    const range='/'+encodeURIComponent(id)+'/values/'+encodeURIComponent("'"+RECEIPT_TAB+"'!A1:J101");
+    const existing=receiptSheetsRequest_(range+'?valueRenderOption=UNFORMATTED_VALUE').values||[];
+    if(existing.length&&JSON.stringify(existing[0])!==JSON.stringify(RECEIPT_HEADERS))throw new Error('Unexpected receipt headers. Nothing overwritten.');
+    for(const row of existing.slice(1))if(row[0]!=='TEST ONLY'||row[1]!==cycle)throw new Error('Receipt sheet contains a different cycle or unexpected data. Nothing overwritten.');
+    routeUsable_(record);
+    const padded=rows.slice();while(padded.length<101)padded.push(Array(10).fill(''));
+    receiptSheetsRequest_(range+'?valueInputOption=RAW','put',{values:padded});
+    const verified=receiptSheetsRequest_(range+'?valueRenderOption=UNFORMATTED_VALUE').values||[];
+    if(JSON.stringify(verified)!==JSON.stringify(rows))throw new Error('Receipt write could not be read-verified. Inspect the sheet before retrying.');
+    return {spreadsheetId:id,count:rows.length-1,cycle:cycle};
+  });
+}
 function updatePilotDelivery(input) {
   requireOwner_();
   if(!input||typeof input!=='object'||!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<0)throw new Error('Missing delivery status revision. Reload the saved route.');
