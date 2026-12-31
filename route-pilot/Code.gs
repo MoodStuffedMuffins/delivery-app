@@ -203,15 +203,15 @@ function savedRouteView_(record,restored) {
   for(const route of record.plan.routes)for(const stop of route.stops) {
     progress[stop.orderId]=deliveryState_(record,stop.orderId);
   }
-  return Object.assign({},record.plan,{monday:record.monday,savedAt:record.savedAt,restored:restored===true,routeVersion:routeVersion_(record),deliveryProgress:progress,notificationTemplates:TEST_EMAIL_TEMPLATES});
+  return Object.assign({},record.plan,{monday:record.monday,savedAt:record.savedAt,restored:restored===true,routeVersion:routeVersion_(record),deliveryProgress:progress,notificationTemplates:TEST_EMAIL_TEMPLATES,automation:Object.assign({enabled:false,days:{},receipts:{}},record.automation||{},{active:autoActive_(record)})});
 }
 function checkPreviousProgress_(record) {
   const old=readSavedRoute_();
   if(!old)return;
   const same=old.monday===record.monday&&old.fingerprint===record.fingerprint;
   const progress=old.deliveryProgress||{};
-  if(!same&&Object.keys(progress).length)throw new Error('The previous test route has delivery progress. Clear it explicitly before replacing it with a different order snapshot.');
-  if(same)record.deliveryProgress=progress;
+  if(!same&&(Object.keys(progress).length||Object.keys((old.automation||{}).receipts||{}).length))throw new Error('The previous test route has delivery progress. Clear it explicitly before replacing it with a different order snapshot.');
+  if(same){record.deliveryProgress=progress;if(old.automation)record.automation=Object.assign({},old.automation,{enabled:false,days:{}});}
 }
 function replaceSavedRoute_(record) {
   checkPreviousProgress_(record);
@@ -347,28 +347,102 @@ function sendPilotNotification(input) {
     routeUsable_(record);
     const stop=record.plan.routes.reduce((all,r)=>all.concat(r.stops),[]).find(s=>s.orderId===id);
     if(!stop)throw new Error('The selected test order is not in the saved route.');
-    const props=PropertiesService.getUserProperties(),day=Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd');
-    const raw=props.getProperty(MAIL_LOG_KEY);
-    let log=raw?JSON.parse(raw):{day:day,attempts:{}};
-    if(log.day!==day)log={day:day,attempts:{}};
-    const key=fingerprint_([record.monday,id,template.key]);
-    if(log.attempts[key])throw new Error('This test notification was already attempted today. Check the owner inbox or spam folder. No duplicate sent.');
-    if(Object.keys(log.attempts).length>=6||MailApp.getRemainingDailyQuota()<1)throw new Error('Daily test email limit reached (6 attempts or available Google quota).');
-    const attachment=input.attachProof===true?privateProofAttachment_(deliveryState_(record,id),id):null;
-    const content=testEmailContent_(template,stop,!!attachment);
-    const message={to:to,subject:content.subject,body:content.body,htmlBody:content.htmlBody,name:'Mood Muffins'};
-    if(attachment)message.attachments=[attachment];
-    // Save the attempt before sending. A timeout or crash cannot cause an automatic duplicate.
-    log.attempts[key]={status:'attempted',at:new Date().toISOString()};
-    props.setProperty(MAIL_LOG_KEY,JSON.stringify(log));
-    try{MailApp.sendEmail(message);}catch(e){
-      throw new Error('Test email send was not confirmed. Check the owner inbox and spam folder; this attempt will not be automatically repeated.');
-    }
-    log.attempts[key]={status:'sent',at:new Date().toISOString()};
-    props.setProperty(MAIL_LOG_KEY,JSON.stringify(log));
-    return {sent:true,subject:content.subject,to:to,attached:!!attachment};
+    return sendTestMail_(record,stop,template,input.attachProof===true,'manual',to);
   });
 }
+function dailyMailLog_() {
+  const props=PropertiesService.getUserProperties(),day=Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd');
+  const raw=props.getProperty(MAIL_LOG_KEY);
+  let log=raw?JSON.parse(raw):{day:day,attempts:{}};
+  if(log.day!==day)log={day:day,attempts:{}};
+  return {props:props,log:log};
+}
+function sendTestMail_(record,stop,template,attachProof,channel,to) {
+  const {props,log}=dailyMailLog_(),id=stop.orderId;
+  // Manual template testing and the explicitly armed automation exercise have
+  // separate deduplication keys but share the same six-attempt daily cap.
+  const key=fingerprint_(channel==='auto'?[record.monday,id,template.key,'auto']:[record.monday,id,template.key]);
+  if(log.attempts[key])throw new Error('This test notification was already attempted today. Check the owner inbox or spam folder. No duplicate sent.');
+  if(Object.keys(log.attempts).length>=6||MailApp.getRemainingDailyQuota()<1)throw new Error('Daily test email limit reached (6 attempts or available Google quota).');
+  const attachment=attachProof?privateProofAttachment_(deliveryState_(record,id),id):null;
+  routeUsable_(record);
+  const content=testEmailContent_(template,stop,!!attachment);
+  const message={to:to,subject:content.subject,body:content.body,htmlBody:content.htmlBody,name:'Mood Muffins'};
+  if(attachment)message.attachments=[attachment];
+  log.attempts[key]={status:'attempted',at:new Date().toISOString()};
+  props.setProperty(MAIL_LOG_KEY,JSON.stringify(log));
+  try{MailApp.sendEmail(message);}catch(e){
+    throw new Error('Test email send was not confirmed. Check the owner inbox and spam folder; this attempt will not be automatically repeated.');
+  }
+  log.attempts[key]={status:'sent',at:new Date().toISOString()};
+  props.setProperty(MAIL_LOG_KEY,JSON.stringify(log));
+  return {sent:true,subject:content.subject,to:to,attached:!!attachment};
+}
+function autoActive_(record) {
+  const a=record.automation;
+  return !!(a&&a.enabled===true&&Date.parse(a.expiresAt)>Date.now());
+}
+function automationRecord_(record) {
+  if(!record.automation)record.automation={enabled:false,expiresAt:null,days:{},receipts:{}};
+  return record.automation;
+}
+function checkedSavedRoute_(input) {
+  const record=readSavedRoute_();
+  if(!record||input.routeVersion!==routeVersion_(record))throw new Error('Load the current saved test route.');
+  routeUsable_(record);
+  return record;
+}
+function configurePilotAutomation(input) {
+  requireOwner_();
+  if(!input||input.confirm!==true||typeof input.enabled!=='boolean')throw new Error('Explicit test automation confirmation required.');
+  return savedRouteLock_(()=>{
+    const record=checkedSavedRoute_(input),a=automationRecord_(record);
+    a.enabled=input.enabled;
+    a.expiresAt=input.enabled?new Date(Date.now()+24*60*60*1000).toISOString():null;
+    writeSavedRoute_(record);
+    return savedRouteView_(record,true);
+  });
+}
+function autoReceipt_(record,id,event) {
+  return ((record.automation||{}).receipts||{})[id+':'+event];
+}
+function autoEvent_(record,stop,event) {
+  const a=automationRecord_(record),key=stop.orderId+':'+event;
+  if(a.receipts[key])return a.receipts[key];
+  if(!autoActive_(record))return null;
+  // Persist the intent before the external send. A crash never triggers another
+  // send for this event, and delivery state is not rolled back on mail failures.
+  a.receipts[key]={status:'attempted',at:new Date().toISOString()};
+  writeSavedRoute_(record);
+  try{
+    const template=TEST_EMAIL_TEMPLATES.find(t=>t.key===event);
+    sendTestMail_(record,stop,template,event==='delivered','auto',ownerMailAddress_());
+    a.receipts[key]={status:'sent',at:new Date().toISOString()};
+  }catch(e){
+    a.receipts[key]={status:'not_confirmed',at:new Date().toISOString(),message:String(e.message||'Test email not confirmed.').slice(0,250)};
+  }
+  writeSavedRoute_(record);
+  return a.receipts[key];
+}
+function startPilotDeliveryDay(input) {
+  requireOwner_();
+  if(!input||input.confirm!==true||!['Monday','Tuesday'].includes(input.day))throw new Error('Confirm one test delivery day.');
+  return savedRouteLock_(()=>{
+    const record=checkedSavedRoute_(input),a=automationRecord_(record);
+    if(!autoActive_(record))throw new Error('Enable test notification automation first.');
+    const day=record.plan.routes.find(r=>r.day===input.day);
+    if(!day||a.days[input.day])throw new Error('This test delivery day is missing or already started.');
+    const eligible=day.stops.filter(s=>['pending','out_for_delivery'].includes(deliveryState_(record,s.orderId).status)&&!autoReceipt_(record,s.orderId,'on_way'));
+    if(!eligible.length)throw new Error('No eligible test stops. Reset a delivered test stop before enabling automation.');
+    const {log}=dailyMailLog_();
+    if(eligible.length>Math.min(6-Object.keys(log.attempts).length,MailApp.getRemainingDailyQuota()))throw new Error('Insufficient daily test email allowance to start this route. No emails sent.');
+    a.days[input.day]={startedAt:new Date().toISOString()};
+    writeSavedRoute_(record);
+    for(const stop of eligible)autoEvent_(record,stop,'on_way');
+    return savedRouteView_(record,true);
+  });
+}
+
 function updatePilotDelivery(input) {
   requireOwner_();
   if(!input||typeof input!=='object'||!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<0)throw new Error('Missing delivery status revision. Reload the saved route.');
@@ -378,12 +452,18 @@ function updatePilotDelivery(input) {
     const record=readSavedRoute_();
     if(!record||input.routeVersion!==routeVersion_(record))throw new Error('The saved route was replaced. Load the current saved route.');
     routeUsable_(record);
-    if(!record.plan.routes.some(route=>route.stops.some(stop=>stop.orderId===id)))throw new Error('Order not found in the verified saved route.');
+    const route=record.plan.routes.find(r=>r.stops.some(stop=>stop.orderId===id));
+    if(!route)throw new Error('Order not found in the verified saved route.');
+    const stop=route.stops.find(s=>s.orderId===id);
     const previous=deliveryState_(record,id);
     if(previous.revision!==input.expectedRevision)throw new Error('This order was updated on another device. Reload the saved route.');
     const next={start:'out_for_delivery',deliver:'delivered',issue:'issue',reset:'pending'}[action];
     const allowed={pending:['start','deliver','issue'],out_for_delivery:['deliver','issue','reset'],issue:['start','deliver','reset'],delivered:['reset']};
     if(!DELIVERY_STATES.includes(previous.status)||!allowed[previous.status].includes(action))throw new Error('This test delivery action is not available for the current status.');
+    const auto=autoActive_(record);
+    if(auto&&action==='reset')throw new Error('Disable test notification automation before resetting a stop.');
+    if(auto&&['start','deliver'].includes(action)&&!record.automation.days[route.day])throw new Error('Start this test delivery day first.');
+    if(auto&&action==='deliver'&&previous.status!=='out_for_delivery')throw new Error('Head to this stop before completing the test delivery.');
     let proof=null;
     if(action==='deliver'){
       proof=saveProof_(record,id,previous.revision,input.photoBase64);
@@ -394,6 +474,8 @@ function updatePilotDelivery(input) {
     record.deliveryProgress=record.deliveryProgress||{};
     record.deliveryProgress[id]=Object.assign({status:next,updatedAt:timestamp,revision:previous.revision+1},proof?{proof:proof}:{});
     writeSavedRoute_(record);
+    if(auto&&action==='start')autoEvent_(record,stop,'approaching');
+    if(auto&&action==='deliver')autoEvent_(record,stop,'delivered');
     return savedRouteView_(record,true);
   });
 }
