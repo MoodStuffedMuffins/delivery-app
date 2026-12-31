@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Moodie Order Sync — Connection Pilot
- * Description: Private Google Sheets connection, eligibility preview, optional scheduled local test-order snapshots, and controlled local test fulfillment completion.
- * Version: 0.5.0
+ * Description: Private Google Sheets connection, eligibility preview, optional scheduled local test-order snapshots, and controlled one-shot automatic local test fulfillment.
+ * Version: 0.6.0
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: Mood Stuffed Muffins
@@ -233,6 +233,7 @@ function moodie_sync_pilot_stop_auto($reason='Stopped by administrator.') {
     $s=moodie_sync_pilot_auto_status();
     $s['message']=$reason;
     update_option('moodie_sync_pilot_auto_status',$s,false);
+    if (!empty(moodie_sync_pilot_fulfillment_auto_config()['enabled'])) moodie_sync_pilot_stop_fulfillment_auto('Automatic order export was stopped; fulfillment authorization revoked.');
 }
 add_filter('cron_schedules',function($s) {
     $s['moodie_sync_five_minutes']=array('interval'=>300,'display'=>'Moodie test order reconciliation every five minutes');
@@ -251,6 +252,7 @@ function moodie_sync_pilot_auto_enable($o,$ids) {
             throw new RuntimeException('Order #'.$id.' is not a known local test order in this cycle.');
         }
     }
+    if (!empty(moodie_sync_pilot_fulfillment_auto_config()['enabled'])) moodie_sync_pilot_stop_fulfillment_auto('Automatic order export was re-enrolled; fulfillment authorization revoked.');
     $a=array('enabled'=>true,'sheet_id'=>$o['sheet_id'],'key_path'=>$o['key_path'],
         'cycle'=>$o['cycle'],'ids'=>$ids,'expires'=>time()+DAY_IN_SECONDS);
     // Create the initial verified snapshot before turning on background synchronization.
@@ -315,6 +317,7 @@ add_action('woocommerce_order_refunded',function($id) {
 },100,1);
 register_deactivation_hook(__FILE__,function(){
     moodie_sync_pilot_stop_auto('Plugin deactivated; automatic pilot disabled.');
+    moodie_sync_pilot_stop_fulfillment_auto('Plugin deactivated; fulfillment disabled.');
 });
 add_action('admin_menu',function(){
     add_submenu_page('woocommerce','Moodie Order Sync','Moodie Order Sync','manage_options','moodie-order-sync-pilot','moodie_sync_pilot_admin');
@@ -503,12 +506,13 @@ add_filter('woocommerce_email_enabled_customer_completed_order',function($enable
         preg_match('/^[A-Za-z0-9_-]{43}$/D',(string)$object->get_meta('_moodie_test_fulfillment_receipt_id'))) return false;
     return $enabled;
 },999,3);
-function moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids) {
+function moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids,$expected=null,$expires=null) {
     if (!moodie_sync_pilot_local() || count($ids)!==1) throw new RuntimeException('This completion pilot accepts exactly one explicitly selected local test order.');
     $id=(int)$ids[0];
     $receipts=moodie_sync_pilot_fulfillment_receipts($o,$receipt_id,$cycle);
     $receipt=$receipts[(string)$id]??null;
     if (!$receipt) throw new RuntimeException('No valid recent receipt for the selected order.');
+    if ($expected!==null && ($receipt!==$expected || time()>=(int)$expires)) throw new RuntimeException('The authorized receipt changed or the automatic pilot expired. No completion attempted.');
     $order=wc_get_order($id);
     if (!$order || $order->get_payment_method_title()!=='Test Payment' || !$order->get_payment_method()) throw new RuntimeException('Selected order is not a local Test Payment order.');
     $marker=(string)$order->get_meta('_moodie_test_fulfillment_receipt_id');
@@ -525,6 +529,7 @@ function moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids) {
     $order=wc_get_order($id);
     if (!$order || $order->get_status()!=='processing' || $order->get_payment_method_title()!=='Test Payment' || !$order->get_payment_method() ||
         (string)$order->get_meta('_moodie_test_fulfillment_receipt_id')!=='') throw new RuntimeException('Local order changed before completion. Nothing completed.');
+    if ($expires!==null && time()>=(int)$expires) throw new RuntimeException('Automatic pilot expired. No completion attempted.');
     // Persist intent before triggering status hooks; fail closed on uncertain outcome.
     $order->update_meta_data('_moodie_test_fulfillment_receipt_id',$receipt[8]);
     $order->update_meta_data('_moodie_test_fulfillment_delivered_utc',$receipt[5]);
@@ -537,6 +542,7 @@ function moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids) {
     $order=wc_get_order($id);
     if (!$order || $order->get_status()!=='processing' || $order->get_payment_method_title()!=='Test Payment' ||
         !hash_equals($receipt[8],(string)$order->get_meta('_moodie_test_fulfillment_receipt_id'))) throw new RuntimeException('Order changed before the completion request.');
+    if ($expires!==null && time()>=(int)$expires) throw new RuntimeException('Pilot expired after recording intent. Inspect the test order before retrying.');
     $updated=$order->update_status('completed','Moodie TEST fulfillment: verified driver receipt. Standard completed-order email suppressed.',false);
     $after=wc_get_order($id);
     if (!$updated || !$after || $after->get_status()!=='completed' || !hash_equals($receipt[8],(string)$after->get_meta('_moodie_test_fulfillment_receipt_id'))) throw new RuntimeException('Completion not confirmed. Inspect the order status before retrying; no automatic repeat.');
@@ -544,6 +550,137 @@ function moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids) {
     $after->save_meta_data();
     return 'Test order #'.$id.' completed from the verified driver receipt. Standard WooCommerce completion email suppressed.';
 }
+// One-shot scheduled completion. A separate per-run handoff token binds
+// an explicitly authorized local order to a freshly frozen driver receipt.
+// Merely publishing an ordinary receipt can never trigger automatic completion.
+function moodie_sync_pilot_fulfillment_auto_config() {
+    $a=get_option('moodie_sync_pilot_fulfillment_auto',array());
+    return is_array($a)?$a:array();
+}
+function moodie_sync_pilot_fulfillment_auto_active($a) {
+    return moodie_sync_pilot_local() && !empty($a['enabled']) && (int)($a['expires']??0)>time();
+}
+function moodie_sync_pilot_stop_fulfillment_auto($message) {
+    $a=moodie_sync_pilot_fulfillment_auto_config();
+    $a['enabled']=false;
+    update_option('moodie_sync_pilot_fulfillment_auto',$a,false);
+    wp_clear_scheduled_hook('moodie_sync_pilot_fulfillment_tick');
+    update_option('moodie_sync_pilot_fulfillment_auto_result',array('message'=>$message,'at'=>time()),false);
+}
+function moodie_sync_pilot_fulfillment_auto_status($message) {
+    update_option('moodie_sync_pilot_fulfillment_auto_result',array('message'=>$message,'at'=>time()),false);
+}
+function moodie_sync_pilot_auto_export_matches($a) {
+    $export=moodie_sync_pilot_auto_config();
+    return moodie_sync_pilot_auto_active($export) && ($export['sheet_id']??null)===$a['sheet_id'] &&
+        ($export['key_path']??null)===$a['key_path'] && ($export['cycle']??null)===$a['cycle'] &&
+        ($export['ids']??array())===array($a['id']);
+}
+function moodie_sync_pilot_arm_fulfillment($o,$receipt_id,$cycle,$ids) {
+    if (!moodie_sync_pilot_local() || count($ids)!==1) throw new RuntimeException('Select one fresh local Test Payment order.');
+    if ($receipt_id===$o['sheet_id'] || !mo_ops_valid_date($cycle)) throw new RuntimeException('Use a separate receipt spreadsheet and valid cutoff Tuesday.');
+    if (moodie_sync_pilot_fulfillment_auto_active(moodie_sync_pilot_fulfillment_auto_config())) throw new RuntimeException('Stop the existing one-shot pilot before arming another.');
+    $id=(int)$ids[0];
+    $a=array('id'=>$id,'cycle'=>$cycle,'sheet_id'=>$o['sheet_id'],'key_path'=>$o['key_path'],'receipt_sheet_id'=>$receipt_id);
+    if (!moodie_sync_pilot_auto_export_matches($a)) throw new RuntimeException('First enable automatic order export for exactly this one test order and cutoff.');
+    $local=moodie_sync_pilot_test_values($cycle,array($id),true);
+    $order=wc_get_order($id);
+    if (count($local)!==2 || !$order || (string)$order->get_meta('_moodie_test_fulfillment_receipt_id')!=='') throw new RuntimeException('Use a fresh eligible test order without a previous completion attempt.');
+    // Validate the existing private receipt connection without requiring any
+    // old receipts to remain fresh. No write to the receipt spreadsheet.
+    $token=moodie_sync_pilot_token($a['key_path'],true);
+    $range=rawurlencode("'Test Receipts'!A1:J1");
+    $header=moodie_sync_pilot_req($receipt_id,$token,'GET','/values/'.$range.'?valueRenderOption=UNFORMATTED_VALUE');
+    if (($header['values']??array())!==array(moodie_sync_pilot_receipt_headers())) throw new RuntimeException('Unexpected receipt sheet header.');
+    $a['digest']=moodie_sync_pilot_receipt_digest($cycle,$local[1]);
+    $a['duos']=(int)$local[1][3];
+    $a['token']=bin2hex(random_bytes(24));
+    $a['armed']=time();
+    $a['expires']=$a['armed']+DAY_IN_SECONDS;
+    $a['enabled']=true;
+    wp_clear_scheduled_hook('moodie_sync_pilot_fulfillment_tick');
+    $scheduled=wp_schedule_event(time()+300,'moodie_sync_five_minutes','moodie_sync_pilot_fulfillment_tick',array(),true);
+    if (is_wp_error($scheduled)||!$scheduled) {
+        moodie_sync_pilot_stop_fulfillment_auto('Could not schedule the fulfillment pilot.');
+        throw new RuntimeException('Automatic fulfillment scheduling failed.');
+    }
+    update_option('moodie_sync_pilot_fulfillment_auto',$a,false);
+    moodie_sync_pilot_fulfillment_auto_status('Armed — waiting for the matching frozen driver handoff. No order changed.');
+    return 'Automatic test fulfillment armed for order #'.$id.' for up to 24 hours. Copy the handoff code into the updated planner.';
+}
+function moodie_sync_pilot_handoff_headers() {
+    return array_merge(moodie_sync_pilot_receipt_headers(),array('Handoff code'));
+}
+function moodie_sync_pilot_read_handoff($a) {
+    $token=moodie_sync_pilot_token($a['key_path'],true);
+    $meta=moodie_sync_pilot_req($a['receipt_sheet_id'],$token,'GET','?fields=sheets(properties(title,gridProperties(rowCount,columnCount)))');
+    $found=false;
+    foreach (($meta['sheets']??array()) as $sheet) {
+        $p=$sheet['properties']??array();
+        if (($p['title']??'')!=='Test Auto Handoff') continue;
+        if (($p['gridProperties']['rowCount']??0)!==2 || ($p['gridProperties']['columnCount']??0)!==11) throw new RuntimeException('Unexpected automatic handoff tab size.');
+        $found=true;
+    }
+    if (!$found) return null;
+    $range=rawurlencode("'Test Auto Handoff'!A1:K2");
+    $read=moodie_sync_pilot_req($a['receipt_sheet_id'],$token,'GET','/values/'.$range.'?valueRenderOption=UNFORMATTED_VALUE');
+    $values=$read['values']??array();
+    if (!$values || $values===array(moodie_sync_pilot_handoff_headers())) return null;
+    if (count($values)!==2 || $values[0]!==moodie_sync_pilot_handoff_headers() || !is_array($values[1]) || count($values[1])!==11) throw new RuntimeException('Invalid automatic handoff schema.');
+    $row=$values[1];
+    // Old handoffs cannot complete new orders; wait for the exact random code.
+    if (!is_string($row[10]) || !hash_equals($a['token'],$row[10])) return null;
+    $receipt=array_slice($row,0,10);
+    $parsed=moodie_sync_pilot_receipt_parse(array(moodie_sync_pilot_receipt_headers(),$receipt),$a['cycle'],time());
+    if (!isset($parsed[(string)$a['id']]) || $receipt[3]!==$a['duos'] || !hash_equals($a['digest'],$receipt[7]) ||
+        moodie_sync_pilot_receipt_time($receipt[5])<$a['armed'] || moodie_sync_pilot_receipt_time($receipt[9])<$a['armed']) {
+        throw new RuntimeException('Matching handoff code has an unexpected order, quantity, address or timestamp. Nothing completed.');
+    }
+    return $receipt;
+}
+function moodie_sync_pilot_fulfillment_auto_run() {
+    return moodie_sync_pilot_lock(function(){
+        $a=moodie_sync_pilot_fulfillment_auto_config();
+        if (!moodie_sync_pilot_fulfillment_auto_active($a)) {
+            if (!empty($a['enabled'])) moodie_sync_pilot_stop_fulfillment_auto('Automatic fulfillment expired or is not local.');
+            return 'Automatic fulfillment is not active.';
+        }
+        if (!moodie_sync_pilot_auto_export_matches($a)) {
+            moodie_sync_pilot_stop_fulfillment_auto('Approved automatic export changed or expired. No completion attempted.');
+            return 'Automatic fulfillment stopped: approved export changed or expired.';
+        }
+        $order=wc_get_order($a['id']);
+        if (!$order || $order->get_status()!=='processing' || $order->get_payment_method_title()!=='Test Payment' || (string)$order->get_meta('_moodie_test_fulfillment_receipt_id')!=='') {
+            moodie_sync_pilot_stop_fulfillment_auto('Order is no longer an unattempted Processing test order. Inspect it. No automatic retry.');
+            return 'Automatic fulfillment stopped: order requires inspection.';
+        }
+        try {
+            $receipt=moodie_sync_pilot_read_handoff($a);
+            if (!$receipt) {
+                $message='Waiting for the matching driver handoff. No order changed.';
+                moodie_sync_pilot_fulfillment_auto_status($message);
+                return $message;
+            }
+            $local=moodie_sync_pilot_test_values($a['cycle'],array($a['id']),true);
+            if (count($local)!==2 || !hash_equals($a['digest'],moodie_sync_pilot_receipt_digest($a['cycle'],$local[1]))) throw new RuntimeException('Authorized order changed. No completion attempted.');
+            if (!moodie_sync_pilot_auto_export_matches($a)||!moodie_sync_pilot_fulfillment_auto_active($a)) throw new RuntimeException('Authorization expired or changed.');
+            // Disarm BEFORE attempting WooCommerce mutation. A crash, timeout
+            // or status-hook error cannot trigger an automatic repeat.
+            moodie_sync_pilot_stop_fulfillment_auto('Completion attempt started. Inspect the order if this result is not updated; no automatic repeat.');
+            if (!empty(moodie_sync_pilot_fulfillment_auto_config()['enabled'])) throw new RuntimeException('Could not verify one-shot disarm. No completion attempted.');
+            $message=moodie_sync_pilot_complete_test($a,$a['receipt_sheet_id'],$a['cycle'],array($a['id']),$receipt,$a['expires']);
+            moodie_sync_pilot_fulfillment_auto_status('Automatic completion verified. '.$message);
+            return 'Automatic completion verified. '.$message;
+        } catch (Throwable $e) {
+            $message='Automatic fulfillment stopped. '.($e instanceof RuntimeException?$e->getMessage():'Unexpected error. Inspect the order.');
+            moodie_sync_pilot_stop_fulfillment_auto($message);
+            return $message;
+        }
+    });
+}
+add_action('moodie_sync_pilot_fulfillment_tick',function(){
+    try {moodie_sync_pilot_fulfillment_auto_run();} catch (Throwable $e) { /* no order details in logs */ }
+});
 function moodie_sync_pilot_fulfillment_admin($o) {
     $config=get_option('moodie_sync_pilot_fulfillment_config',array());
     if (!is_array($config)) $config=array();
@@ -561,7 +698,22 @@ function moodie_sync_pilot_fulfillment_admin($o) {
     echo '<tr><th><label for="receipt_ids">Explicit local test order IDs</label></th><td><input id="receipt_ids" name="receipt_ids" class="regular-text" maxlength="1200" required value="'.esc_attr(implode(', ',$config['ids']??array())).'"></td></tr></table>';
     echo '<p><button class="button button-secondary" type="submit" name="fulfillment_mode" value="preview">Read and validate test receipts</button></p>';
     echo '<p><label><input type="checkbox" name="confirm_completion" value="1"> I authorize completing the single selected local Test Payment order using the verified receipt. I understand this changes its status and removes it from the active delivery snapshot.</label></p>';
-    echo '<p><button class="button button-primary" type="submit" name="fulfillment_mode" value="complete">Complete verified test order</button></p></form>';
+    echo '<p><button class="button button-primary" type="submit" name="fulfillment_mode" value="complete">Complete verified test order</button></p>';
+    $a=moodie_sync_pilot_fulfillment_auto_config();
+    $active=moodie_sync_pilot_fulfillment_auto_active($a);
+    $status=get_option('moodie_sync_pilot_fulfillment_auto_result',array());
+    echo '<hr><h2>Automatic test fulfillment (one order, 24 hours)</h2><p>First enable automatic order export for exactly one fresh local Test Payment order. Arm completion below. Only a matching new driver handoff can complete it. The ordinary receipt alone is not sufficient.</p>';
+    echo '<p><strong>Status:</strong> '.($active?'Armed — waiting for driver handoff':'Disabled').'</p>';
+    if (!empty($status['message'])) echo '<p><strong>Last result:</strong> '.esc_html($status['message']).'</p>';
+    if ($active) {
+        echo '<p>Order #'.esc_html((string)$a['id']).' · Cutoff '.esc_html($a['cycle']).' · Expires '.esc_html(wp_date('M j, Y g:i A',(int)$a['expires'])).'</p>';
+        echo '<p><label for="handoff_code">Private one-time handoff code</label><br><input id="handoff_code" class="large-text code" readonly value="'.esc_attr($a['token']).'"></p><p class="description">Copy only into your private Route Planner. Do not share this code.</p>';
+        echo '<p><button class="button" formnovalidate name="fulfillment_mode" value="auto_check">Check handoff now</button> <button class="button" formnovalidate name="fulfillment_mode" value="auto_stop">Stop automatic fulfillment</button></p>';
+    } else {
+        echo '<p><label><input type="checkbox" name="confirm_auto_fulfillment" value="1"> I authorize the selected fresh local test order to be completed once automatically after a matching verified driver handoff.</label></p>';
+        echo '<p><button class="button button-primary" name="fulfillment_mode" value="auto_arm">Arm automatic test fulfillment</button></p>';
+    }
+    echo '<p class="description">Checks run every five minutes when LocalWP and WordPress scheduled jobs are running. Standard completed-order email is suppressed for the marked local test order. Third-party hooks may behave independently.</p></form>';
     if (!empty($result['rows'])) {
         echo '<table class="widefat striped"><thead><tr><th>Order</th><th>Preview result</th></tr></thead><tbody>';
         foreach ($result['rows'] as $row) echo '<tr><td>#'.esc_html((string)$row['id']).'</td><td>'.esc_html($row['result']).'</td></tr>';
@@ -573,16 +725,34 @@ add_action('admin_post_moodie_sync_pilot_fulfillment_action',function(){
     check_admin_referer('moodie_sync_pilot_fulfillment_action');
     $result=array('ok'=>false,'message'=>'Receipt preview failed.');
     try {
+        $mode=isset($_POST['fulfillment_mode'])&&is_string($_POST['fulfillment_mode'])?sanitize_key(wp_unslash($_POST['fulfillment_mode'])):'preview';
+        if ($mode==='auto_stop' || $mode==='auto_check') {
+            if ($mode==='auto_stop') {
+                moodie_sync_pilot_lock(function(){moodie_sync_pilot_stop_fulfillment_auto('Stopped by administrator.');});
+                $result=array('ok'=>true,'message'=>'Automatic test fulfillment stopped.');
+            } else {
+                $message=moodie_sync_pilot_fulfillment_auto_run();
+                $result=array('ok'=>strpos($message,'stopped')===false,'message'=>$message);
+            }
+            set_transient('moodie_sync_pilot_fulfillment_result_'.get_current_user_id(),$result,120);
+            wp_safe_redirect(admin_url('admin.php?page=moodie-order-sync-pilot'));exit;
+        }
         $o=moodie_sync_pilot_options();
         $receipt_id=isset($_POST['receipt_sheet_id'])&&is_string($_POST['receipt_sheet_id'])?trim(sanitize_text_field(wp_unslash($_POST['receipt_sheet_id']))):'';
         $cycle=isset($_POST['receipt_cycle'])&&is_string($_POST['receipt_cycle'])?trim(sanitize_text_field(wp_unslash($_POST['receipt_cycle']))):'';
         if (!preg_match('/^[A-Za-z0-9_-]{15,150}$/D',$receipt_id) || empty($o['key_path']) || empty($o['sheet_id'])) throw new RuntimeException('Configure the original connection and enter a valid separate receipt spreadsheet ID.');
         $ids=moodie_sync_pilot_test_ids(isset($_POST['receipt_ids'])&&is_string($_POST['receipt_ids'])?wp_unslash($_POST['receipt_ids']):'');
         update_option('moodie_sync_pilot_fulfillment_config',array('receipt_sheet_id'=>$receipt_id,'cycle'=>$cycle,'ids'=>$ids),false);
-        $mode=isset($_POST['fulfillment_mode'])&&is_string($_POST['fulfillment_mode'])?sanitize_key(wp_unslash($_POST['fulfillment_mode'])):'preview';
-        if ($mode==='complete') {
+        if ($mode==='auto_arm') {
+            if (($_POST['confirm_auto_fulfillment']??'')!=='1') throw new RuntimeException('Explicit automatic local test completion confirmation required.');
+            $message=moodie_sync_pilot_lock(function()use($o,$receipt_id,$cycle,$ids){return moodie_sync_pilot_arm_fulfillment($o,$receipt_id,$cycle,$ids);});
+            $result=array('ok'=>true,'message'=>$message);
+        } elseif ($mode==='complete') {
             if (($_POST['confirm_completion']??'')!=='1') throw new RuntimeException('Explicit local test completion confirmation required.');
-            $message=moodie_sync_pilot_lock(function()use($o,$receipt_id,$cycle,$ids){return moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids);});
+            $message=moodie_sync_pilot_lock(function()use($o,$receipt_id,$cycle,$ids){
+                if (moodie_sync_pilot_fulfillment_auto_active(moodie_sync_pilot_fulfillment_auto_config())) throw new RuntimeException('Stop automatic fulfillment before using manual completion.');
+                return moodie_sync_pilot_complete_test($o,$receipt_id,$cycle,$ids);
+            });
             $result=array('ok'=>true,'message'=>$message);
         } elseif ($mode==='preview') {
             $preview=moodie_sync_pilot_lock(function()use($o,$receipt_id,$cycle,$ids){return moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids);});
