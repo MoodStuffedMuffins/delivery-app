@@ -220,6 +220,79 @@ function replaceSavedRoute_(record) {
   writeSavedRoute_(record);
   return savedRouteView_(record,false);
 }
+// Drive access is deliberately limited to files created/authorized by this app.
+const PROOF_FOLDER_KEY='MOODIE_TEST_PROOF_FOLDER_ID';
+const PROOF_FIELDS='id,mimeType,trashed,ownedByMe,shared,parents,size,md5Checksum,appProperties';
+const PROOF_MAX_BYTES=2*1024*1024;
+function driveRequest_(path,options) {
+  const url='https://www.googleapis.com/'+path;
+  const opts=Object.assign({method:'get',muteHttpExceptions:true,followRedirects:false},options||{});
+  opts.headers={Authorization:'Bearer '+ScriptApp.getOAuthToken()};
+  let response;
+  try{response=UrlFetchApp.fetch(url,opts);}catch(e){throw new Error('Drive connection unavailable. No delivery completion confirmed.');}
+  const code=response.getResponseCode();
+  if(code<200||code>=300)throw new Error('Private Drive request failed (HTTP '+code+'). Check Drive API and authorization. No delivery completion confirmed.');
+  return JSON.parse(response.getContentText());
+}
+function driveId_(id) {return typeof id==='string'&&/^[A-Za-z0-9_-]{10,200}$/.test(id);}
+function privateDriveFile_(file,mime) {
+  if(!file||!driveId_(file.id)||file.mimeType!==mime||file.ownedByMe!==true||file.shared!==false||file.trashed!==false)throw new Error('Drive item is not verified private and owned by this account. Upload blocked.');
+  return file;
+}
+function proofFolder_() {
+  const props=PropertiesService.getUserProperties(),mime='application/vnd.google-apps.folder';
+  let id=props.getProperty(PROOF_FOLDER_KEY);
+  if(id){
+    if(!driveId_(id))throw new Error('Invalid proof folder configuration.');
+    return privateDriveFile_(driveRequest_('drive/v3/files/'+encodeURIComponent(id)+'?fields='+encodeURIComponent(PROOF_FIELDS)),mime).id;
+  }
+  const folder=privateDriveFile_(driveRequest_('drive/v3/files?fields='+encodeURIComponent(PROOF_FIELDS),{
+    method:'post',contentType:'application/json',payload:JSON.stringify({name:'Moodie TEST Delivery Proof',mimeType:mime})
+  }),mime);
+  props.setProperty(PROOF_FOLDER_KEY,folder.id);
+  return folder.id;
+}
+function photoBytes_(base64) {
+  if(typeof base64!=='string'||base64.length>Math.ceil(PROOF_MAX_BYTES/3)*4||base64.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(base64))throw new Error('A valid delivery JPEG photo (up to 2 MB) is required.');
+  let bytes;
+  try{bytes=Utilities.base64Decode(base64);}catch(e){throw new Error('The delivery photo could not be decoded.');}
+  if(bytes.length<4||bytes.length>PROOF_MAX_BYTES||(bytes[0]&255)!==255||(bytes[1]&255)!==216||(bytes[bytes.length-2]&255)!==255||(bytes[bytes.length-1]&255)!==217)throw new Error('Invalid JPEG delivery photo.');
+  return bytes;
+}
+function md5Hex_(bytes) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.MD5,bytes).map(b=>(b&255).toString(16).padStart(2,'0')).join('');
+}
+function verifyProof_(file,folder,checksum,size,key) {
+  privateDriveFile_(file,'image/jpeg');
+  if(!Array.isArray(file.parents)||file.parents.length!==1||file.parents[0]!==folder||file.md5Checksum!==checksum||Number(file.size)!==size||!file.appProperties||file.appProperties.moodieProofKey!==key)throw new Error('Drive photo could not be verified. Delivery was not marked complete.');
+  return file.id;
+}
+function saveProof_(record,id,revision,base64) {
+  const bytes=photoBytes_(base64),checksum=md5Hex_(bytes),folder=proofFolder_();
+  // A retry of the same photo for the same status revision can reuse the upload.
+  const key=fingerprint_([routeVersion_(record),id,revision,checksum]);
+  const q="'"+folder+"' in parents and trashed = false and appProperties has { key='moodieProofKey' and value='"+key+"' }";
+  const listed=driveRequest_('drive/v3/files?q='+encodeURIComponent(q)+'&fields='+encodeURIComponent('nextPageToken,files('+PROOF_FIELDS+')')+'&pageSize=10');
+  const matches=listed.files||[];
+  if(listed.nextPageToken||matches.length>1)throw new Error('Multiple matching test photos found. Review the private Drive folder before retrying.');
+  let file=matches[0];
+  if(!file){
+    const boundary='moodie_'+Utilities.getUuid();
+    const meta={name:'TEST-order-'+id+'-'+record.monday+'-'+key.slice(0,10)+'.jpg',mimeType:'image/jpeg',parents:[folder],appProperties:{moodieProofKey:key}};
+    const start='--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify(meta)+'\r\n--'+boundary+'\r\nContent-Type: image/jpeg\r\n\r\n';
+    const end='\r\n--'+boundary+'--\r\n';
+    const payload=Utilities.newBlob(start).getBytes().concat(bytes,Utilities.newBlob(end).getBytes());
+    file=driveRequest_('upload/drive/v3/files?uploadType=multipart&fields='+encodeURIComponent(PROOF_FIELDS),{
+      method:'post',contentType:'multipart/related; boundary='+boundary,payload:payload
+    });
+  }
+  const fileId=verifyProof_(file,folder,checksum,bytes.length,key);
+  return {fileId:fileId,uploadedAt:new Date().toISOString()};
+}
+function checkPilotProofStorage() {
+  requireOwner_();
+  return savedRouteLock_(()=>({folderId:proofFolder_(),private:true}));
+}
 function updatePilotDelivery(input) {
   requireOwner_();
   if(!input||typeof input!=='object'||!Number.isSafeInteger(input.expectedRevision)||input.expectedRevision<0)throw new Error('Missing delivery status revision. Reload the saved route.');
@@ -235,9 +308,15 @@ function updatePilotDelivery(input) {
     const next={start:'out_for_delivery',deliver:'delivered',issue:'issue',reset:'pending'}[action];
     const allowed={pending:['start','deliver','issue'],out_for_delivery:['deliver','issue','reset'],issue:['start','deliver','reset'],delivered:['reset']};
     if(!DELIVERY_STATES.includes(previous.status)||!allowed[previous.status].includes(action))throw new Error('This test delivery action is not available for the current status.');
+    let proof=null;
+    if(action==='deliver'){
+      proof=saveProof_(record,id,previous.revision,input.photoBase64);
+      // WooCommerce sync may change while the photo is uploading.
+      routeUsable_(record);
+    }
     const timestamp=new Date().toISOString();
     record.deliveryProgress=record.deliveryProgress||{};
-    record.deliveryProgress[id]={status:next,updatedAt:timestamp,revision:previous.revision+1};
+    record.deliveryProgress[id]=Object.assign({status:next,updatedAt:timestamp,revision:previous.revision+1},proof?{proof:proof}:{});
     writeSavedRoute_(record);
     return savedRouteView_(record,true);
   });
