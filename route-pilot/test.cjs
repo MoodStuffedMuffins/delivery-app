@@ -113,3 +113,29 @@ assert.equal(ctx.loadSavedPilotRoute().count,1);
 assert.equal(ctx.clearSavedPilotRoute(),true);
 assert.throws(()=>ctx.loadSavedPilotRoute(),/No saved test route/);
 console.log('Saved route persistence, owner checks, stale snapshot rejection and removal passed.');
+
+// Storage diagnostic exercises the same save endpoint with no order/route API read.
+const readsBeforeProbe=reads;
+const storedBeforeProbe=JSON.stringify(savedStore);
+assert.equal(ctx.savePilotRoute('storage-check').storageChecked,true);
+assert.equal(reads,readsBeforeProbe);
+assert.equal(JSON.stringify(savedStore),storedBeforeProbe);
+actor='other@example.com';
+assert.throws(()=>ctx.savePilotRoute('storage-check'),/Private driver access/);
+actor='owner@example.com';
+// Integrated opt-in save, including fresh-snapshot rejection and no implicit save.
+const unsaved=ctx.finishPilotPlan_(complete,'2027-01-11',current.fingerprint,false);
+assert.ok(unsaved.candidateId);
+assert.equal(ctx.readSavedRoute_(),null);
+const integrated=ctx.finishPilotPlan_(complete,'2027-01-11',current.fingerprint,true);
+assert.ok(integrated.savedAt);
+assert.equal(ctx.loadSavedPilotRoute().count,1);
+assert.equal(ctx.savePilotRoute('storage-check').storageChecked,true);
+assert.equal(ctx.loadSavedPilotRoute().count,1);
+ctx.clearSavedPilotRoute();
+row[4]='200 Example Way';
+const stale=ctx.finishPilotPlan_(complete,'2027-01-11',current.fingerprint,true);
+assert.ok(stale.saveError.includes('snapshot changed'));
+assert.equal(ctx.readSavedRoute_(),null);
+row[4]='100 Example Way';
+console.log('Storage diagnostic and automatic opt-in save checks passed.');
