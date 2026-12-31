@@ -203,7 +203,7 @@ function savedRouteView_(record,restored) {
   for(const route of record.plan.routes)for(const stop of route.stops) {
     progress[stop.orderId]=deliveryState_(record,stop.orderId);
   }
-  return Object.assign({},record.plan,{monday:record.monday,savedAt:record.savedAt,restored:restored===true,routeVersion:routeVersion_(record),deliveryProgress:progress});
+  return Object.assign({},record.plan,{monday:record.monday,savedAt:record.savedAt,restored:restored===true,routeVersion:routeVersion_(record),deliveryProgress:progress,notificationTemplates:TEST_EMAIL_TEMPLATES});
 }
 function checkPreviousProgress_(record) {
   const old=readSavedRoute_();
@@ -292,6 +292,82 @@ function saveProof_(record,id,revision,base64) {
 function checkPilotProofStorage() {
   requireOwner_();
   return savedRouteLock_(()=>({folderId:proofFolder_(),private:true}));
+}
+// Owner-only notification pilot. Never sends to customer addresses.
+const TEST_EMAIL_TEMPLATES=[
+  {key:'on_way',label:'On the way',headline:'Your Moodies are on the way.',message:'Good moods are on the move! Your Moodies are on our delivery route. We look forward to bringing a little joy to your day.'},
+  {key:'approaching',label:'Almost there',headline:'Your Moodies are almost here.',message:'Your delivery is approaching. Please make sure your delivery area is accessible so we can drop off your Moodies.'},
+  {key:'delivered',label:'Delivered',headline:'Your Moodies Have Arrived. Let the Moments Begin.',message:'Your Moodies have been delivered. Take a moment to slow down, savor every layer, and enjoy your Moodie moment.'}
+];
+const MAIL_LOG_KEY='MOODIE_TEST_MAIL_DAILY';
+function ownerMailAddress_() {
+  const owner=(PropertiesService.getScriptProperties().getProperty('OWNER_EMAIL')||'').trim().toLowerCase();
+  if(!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(owner))throw new Error('Configure one valid owner email address.');
+  return owner;
+}
+function htmlEscape_(value) {
+  return String(value).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+function testEmailContent_(template,stop,proofAttached) {
+  const order='Test order #'+stop.orderId+' · '+stop.duos+' DUO(s)';
+  const note='TEST ONLY — This is a simulated delivery notification, not a real customer delivery.';
+  const proof=proofAttached?'A test delivery photo is attached.':'';
+  const body=[note,template.headline,template.message,order,proof,'Mood Muffins','Every Mood Has Layers.'].filter(Boolean).join('\n\n');
+  const h=htmlEscape_;
+  const html='<div style="background:#f7f2e9;padding:24px 12px;font-family:Arial,sans-serif;color:#312521"><div style="max-width:580px;margin:auto;background:#fffaf4;border:1px solid #e0d5c9;border-radius:12px;overflow:hidden"><div style="background:#482039;color:white;padding:24px"><div style="font-size:20px;font-weight:bold;letter-spacing:1px">MOOD MUFFINS</div><div style="color:#f0d9ba;margin-top:6px">Every Mood Has Layers.</div></div><div style="padding:24px"><div style="font-size:12px;font-weight:bold;color:#8e342a">'+h(note)+'</div><h1 style="font: bold 28px Georgia,serif;color:#482039">'+h(template.headline)+'</h1><p style="line-height:1.6">'+h(template.message)+'</p><p style="background:#edf3ee;padding:12px;border-radius:8px">'+h(order)+'</p>'+(proof?'<p>'+h(proof)+'</p>':'')+'<p style="color:#76635d;font-size:13px">Every Mood Deserves Its Moment.</p></div></div></div>';
+  return {subject:'[TEST] '+template.headline,body:body,htmlBody:html};
+}
+function privateProofAttachment_(state,orderId) {
+  if(state.status!=='delivered'||!state.proof||!driveId_(state.proof.fileId))throw new Error('A verified saved delivery photo is required for an attachment.');
+  const folderId=PropertiesService.getUserProperties().getProperty(PROOF_FOLDER_KEY);
+  if(!driveId_(folderId))throw new Error('Private proof folder is missing.');
+  const folder=privateDriveFile_(driveRequest_('drive/v3/files/'+encodeURIComponent(folderId)+'?fields='+encodeURIComponent(PROOF_FIELDS)),'application/vnd.google-apps.folder');
+  const id=state.proof.fileId;
+  const file=privateDriveFile_(driveRequest_('drive/v3/files/'+encodeURIComponent(id)+'?fields='+encodeURIComponent(PROOF_FIELDS)),'image/jpeg');
+  if(file.id!==id||!Array.isArray(file.parents)||file.parents.length!==1||file.parents[0]!==folder.id||!file.appProperties||!file.appProperties.moodieProofKey||!Number.isSafeInteger(Number(file.size))||Number(file.size)<4||Number(file.size)>PROOF_MAX_BYTES)throw new Error('Stored proof is not verified.');
+  const response=UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?alt=media',{
+    method:'get',headers:{Authorization:'Bearer '+ScriptApp.getOAuthToken()},muteHttpExceptions:true,followRedirects:false
+  });
+  if(response.getResponseCode()!==200)throw new Error('Cannot read private proof attachment.');
+  const bytes=response.getContent();
+  if(bytes.length!==Number(file.size)||md5Hex_(bytes)!==file.md5Checksum)throw new Error('Proof attachment could not be verified.');
+  return Utilities.newBlob(bytes,'image/jpeg','TEST-order-'+orderId+'-proof.jpg');
+}
+function sendPilotNotification(input) {
+  requireOwner_();
+  if(!input||typeof input!=='object'||input.confirm!==true)throw new Error('Explicit test email confirmation required.');
+  const template=TEST_EMAIL_TEMPLATES.find(t=>t.key===input.event);
+  const id=String(input.orderId||'');
+  if(!template||!/^[1-9][0-9]{0,9}$/.test(id))throw new Error('Choose a valid test order and notification.');
+  if(input.attachProof===true&&template.key!=='delivered')throw new Error('Proof may only be attached to a delivered test email.');
+  const to=ownerMailAddress_();
+  return savedRouteLock_(()=>{
+    const record=readSavedRoute_();
+    if(!record||input.routeVersion!==routeVersion_(record))throw new Error('Load the current saved test route.');
+    routeUsable_(record);
+    const stop=record.plan.routes.reduce((all,r)=>all.concat(r.stops),[]).find(s=>s.orderId===id);
+    if(!stop)throw new Error('The selected test order is not in the saved route.');
+    const props=PropertiesService.getUserProperties(),day=Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd');
+    const raw=props.getProperty(MAIL_LOG_KEY);
+    let log=raw?JSON.parse(raw):{day:day,attempts:{}};
+    if(log.day!==day)log={day:day,attempts:{}};
+    const key=fingerprint_([record.monday,id,template.key]);
+    if(log.attempts[key])throw new Error('This test notification was already attempted today. Check the owner inbox or spam folder. No duplicate sent.');
+    if(Object.keys(log.attempts).length>=6||MailApp.getRemainingDailyQuota()<1)throw new Error('Daily test email limit reached (6 attempts or available Google quota).');
+    const attachment=input.attachProof===true?privateProofAttachment_(deliveryState_(record,id),id):null;
+    const content=testEmailContent_(template,stop,!!attachment);
+    const message={to:to,subject:content.subject,body:content.body,htmlBody:content.htmlBody,name:'Mood Muffins'};
+    if(attachment)message.attachments=[attachment];
+    // Save the attempt before sending. A timeout or crash cannot cause an automatic duplicate.
+    log.attempts[key]={status:'attempted',at:new Date().toISOString()};
+    props.setProperty(MAIL_LOG_KEY,JSON.stringify(log));
+    try{MailApp.sendEmail(message);}catch(e){
+      throw new Error('Test email send was not confirmed. Check the owner inbox and spam folder; this attempt will not be automatically repeated.');
+    }
+    log.attempts[key]={status:'sent',at:new Date().toISOString()};
+    props.setProperty(MAIL_LOG_KEY,JSON.stringify(log));
+    return {sent:true,subject:content.subject,to:to,attached:!!attachment};
+  });
 }
 function updatePilotDelivery(input) {
   requireOwner_();
