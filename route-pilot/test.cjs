@@ -445,3 +445,55 @@ assert.throws(()=>ctx.publishPilotFulfillment(receiptInput),/different cycle/);
 assert.equal(receiptWrites,2);
 assert.equal(JSON.stringify(propWrites),quotaBefore);
 console.log('Private receipt publication, readback, no PII, stable receipt, sharing and cycle gates passed.');
+
+// A completed route can be read after Woo removes it from the active snapshot.
+// Every prior mutation endpoint still requires the unchanged active snapshot.
+receiptRows[1][1]='2027-01-05';
+const priorHistoryFetch=ctx.UrlFetchApp.fetch;
+let historySnapshot=[header],historyStatus=200,historyGets=0;
+ctx.UrlFetchApp.fetch=(url,opt)=>{
+ if(decodeURIComponent(url).includes("'Pilot Orders 2027-01-05'!A1:J101")){
+  assert.equal(opt.method,'get');historyGets++;
+  return {getResponseCode:()=>historyStatus,getContentText:()=>JSON.stringify({values:historySnapshot})};
+ }
+ return priorHistoryFetch(url,opt);
+};
+const beforeHistoryStore=JSON.stringify(savedStore),beforeHistoryMails=sentMessages.length;
+const historical=ctx.loadSavedPilotRoute();
+assert.equal(historical.historyOnly,true);
+assert.equal(historical.receiptsVerified,true);
+assert.equal(historical.deliveryProgress['123'].status,'delivered');
+assert.equal(historical.deliveryProgress['123'].proof.fileId,proof1.fileId);
+assert.equal(historical.automation.active,false);
+assert.equal(JSON.stringify(savedStore),beforeHistoryStore);
+assert.equal(receiptWrites,2);
+assert.equal(sentMessages.length,beforeHistoryMails);
+assert.equal(JSON.stringify(propWrites),quotaBefore);
+assert.throws(()=>ctx.loadPilotOrders('2027-01-11'),/No test orders/);
+assert.throws(()=>ctx.updatePilotDelivery({routeVersion:historical.routeVersion,orderId:'123',action:'reset',expectedRevision:4}),/No test orders/);
+assert.throws(()=>ctx.configurePilotAutomation({routeVersion:historical.routeVersion,enabled:true,confirm:true}),/No test orders/);
+assert.throws(()=>ctx.startPilotDeliveryDay({routeVersion:historical.routeVersion,day:'Monday',confirm:true}),/No test orders/);
+assert.throws(()=>ctx.sendPilotNotification({...sendInput,routeVersion:historical.routeVersion}),/No test orders/);
+assert.throws(()=>ctx.publishPilotFulfillment({routeVersion:historical.routeVersion,confirm:true}),/No test orders/);
+actor='intruder@example.com';assert.throws(()=>ctx.loadSavedPilotRoute(),/Private driver access/);actor='owner@example.com';
+receiptRows[1][8]='bad-receipt';
+assert.throws(()=>ctx.loadSavedPilotRoute(),/could not be matched/);
+receiptRows[1][8]=stableReceipt;
+receiptShared=true;assert.throws(()=>ctx.loadSavedPilotRoute(),/unexpected sharing/);receiptShared=false;
+historyStatus=503;assert.throws(()=>ctx.loadSavedPilotRoute(),/HTTP 503/);historyStatus=200;
+const originalRecord=ctx.readSavedRoute_();
+ctx.writeSavedRoute_({...originalRecord,deliveryProgress:{}});
+assert.throws(()=>ctx.loadSavedPilotRoute(),/No test orders/);
+ctx.writeSavedRoute_(originalRecord);
+historySnapshot=[header, row];
+assert.equal(ctx.loadSavedPilotRoute().historyOnly,undefined);
+historySnapshot=[header];
+ctx.Utilities.formatDate=(d,tz,p)=>p==='yyyy-MM-dd'?'2027-01-14':d.toISOString().slice(0,16).replace('T',' ');
+assert.equal(ctx.loadSavedPilotRoute().historyOnly,true);
+assert.throws(()=>ctx.publishPilotFulfillment({routeVersion:historical.routeVersion,confirm:true}),/window has ended/);
+assert.equal(receiptWrites,2);
+assert.equal(sentMessages.length,beforeHistoryMails);
+assert.equal(JSON.stringify(propWrites),quotaBefore);
+const driver=fs.readFileSync(__dirname+'/Driver.html','utf8');
+new vm.Script(driver.match(/<script>([\s\S]*?)<\/script>/)[1]);
+console.log('Completed history, receipt mismatch, private sharing, owner checks, read-only mutation gates, expired history and client syntax passed.');
