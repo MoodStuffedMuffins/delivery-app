@@ -54,6 +54,9 @@ function cutoffForMonday_(monday) {
   if(new Date(monday+'T00:00:00Z').getUTCDay()!==1) throw new Error('Select a Monday.');
   return datePlus_(monday,-6);
 }
+function inactiveRouteError_(message) {
+  const error=new Error(message);error.inactiveTestRoute=true;return error;
+}
 function parsePilotRows_(values,cycle) {
   if(!Array.isArray(values)||!Array.isArray(values[0])||JSON.stringify(values[0])!==JSON.stringify(PILOT_HEADERS)) {
     throw new Error('Unexpected test snapshot headers. Re-export from Moodie Order Sync.');
@@ -72,7 +75,7 @@ function parsePilotRows_(values,cycle) {
     if(address.length>300)throw new Error('A test delivery address is too long.');
     ids.add(id);orders.push({orderId:id,duos:qty,address:address,navigationAddress:navigationAddress});
   }
-  if(!orders.length)throw new Error('No test orders in this cycle. Export test orders from WooCommerce first.');
+  if(!orders.length)throw inactiveRouteError_('No test orders in this cycle. Export test orders from WooCommerce first.');
   if(orders.length>36)throw new Error('Pilot supports at most 36 stops. Reduce the test snapshot.');
   return orders;
 }
@@ -142,9 +145,9 @@ function savedRouteLock_(fn) {
 }
 function routeUsable_(record) {
   if(!record||record.mode!=='TEST ONLY'||!record.plan||record.plan.unassigned.length||!record.plan.count)throw new Error('Only a complete test route can be saved.');
-  if(Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd')>=datePlus_(record.monday,2))throw new Error('The saved delivery window has ended. Calculate a new test route.');
+  if(Utilities.formatDate(new Date(),TZ,'yyyy-MM-dd')>=datePlus_(record.monday,2))throw inactiveRouteError_('The saved delivery window has ended. Calculate a new test route.');
   const current=pilotSnapshot_(record.monday);
-  if(current.fingerprint!==record.fingerprint)throw new Error('The order snapshot changed. This saved route cannot be used. Load the current test orders and calculate a new route.');
+  if(current.fingerprint!==record.fingerprint)throw inactiveRouteError_('The order snapshot changed. This saved route cannot be used. Load the current test orders and calculate a new route.');
 }
 function candidate_(plan,date,fingerprint) {
   if(plan.unassigned.length||!plan.count) return plan;
@@ -576,12 +579,51 @@ function savePilotRoute(candidateId) {
     return view;
   });
 }
+// An inactive route must never be reopened for delivery actions. The owner can
+// view its last recorded delivery history only when every saved stop has a
+// matching published receipt and the private proof still verifies. This is
+// driver-side history, not an independent WooCommerce completion check.
+function completedHistoryView_(record) {
+  const stops=record.plan.routes.flatMap(r=>r.stops);
+  if(!stops.length||stops.length!==record.plan.count||new Set(stops.map(s=>s.orderId)).size!==stops.length||
+    stops.some(s=>{const state=deliveryState_(record,s.orderId);return state.status!=='delivered'||!state.proof||!state.updatedAt;}))return null;
+  // Never create a receipt spreadsheet or publish anything during a history read.
+  const stored=PropertiesService.getUserProperties().getProperty(RECEIPT_SHEET_KEY);
+  if(!driveId_(stored))return null;
+  const id=receiptSheetId_();
+  if(id!==stored)throw new Error('The saved receipt spreadsheet changed.');
+  const range='/'+encodeURIComponent(id)+'/values/'+encodeURIComponent("'"+RECEIPT_TAB+"'!A1:J101");
+  const rows=receiptSheetsRequest_(range+'?valueRenderOption=UNFORMATTED_VALUE').values||[];
+  if(rows.length!==stops.length+1||JSON.stringify(rows[0])!==JSON.stringify(RECEIPT_HEADERS))throw new Error('Completed history receipts could not be matched.');
+  const expected=fulfillmentRows_(record); // rechecks private photos; no writes
+  const seen=new Set();
+  for(const row of rows.slice(1)){
+    if(!Array.isArray(row)||row.length!==10||seen.has(row[2]))throw new Error('Completed history receipts could not be matched.');
+    seen.add(row[2]);
+    const match=expected.slice(1).find(r=>r[2]===row[2]);
+    const t=Date.parse(row[9]),delivered=Date.parse(row[5]);
+    if(!match||JSON.stringify(row.slice(0,9))!==JSON.stringify(match.slice(0,9))||
+      !Number.isFinite(t)||!Number.isFinite(delivered)||t<delivered||t>Date.now()+300000||
+      new Date(t).toISOString()!==row[9])throw new Error('Completed history receipts could not be matched.');
+  }
+  const view=savedRouteView_(record,true);
+  view.historyOnly=true;
+  view.receiptsVerified=true;
+  view.automation=Object.assign({},view.automation,{active:false,enabled:false});
+  return view;
+}
 function loadSavedPilotRoute() {
   requireOwner_();
   return savedRouteLock_(()=>{
     const record=readSavedRoute_();
     if(!record)throw new Error('No saved test route yet. Calculate and save one first.');
-    routeUsable_(record);
+    try{routeUsable_(record);}
+    catch(error){
+      if(!error.inactiveTestRoute)throw error;
+      const history=completedHistoryView_(record);
+      if(history)return history;
+      throw error;
+    }
     return savedRouteView_(record,true);
   });
 }
