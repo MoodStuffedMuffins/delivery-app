@@ -389,3 +389,59 @@ assert.equal(sentMessages.length,beforeAuto+3);
 assert.equal(JSON.stringify(propWrites),quotaBefore);
 ctx.clearSavedPilotRoute();
 console.log('Automatic trigger opt-in, day start, next-stop alert, photo confirmation, shared quota, stale route checks and send-failure independence passed.');
+
+// Receipt return path: owner-only private sheet, no WooCommerce mutation or PII.
+const receiptId='mock_receipts_sheet_id_123';
+const existingFetch=ctx.UrlFetchApp.fetch;
+let receiptRows=[],receiptShared=false,receiptWrites=0;
+ctx.UrlFetchApp.fetch=(url,opt)=>{
+ if(url==='https://sheets.googleapis.com/v4/spreadsheets?fields=spreadsheetId'){
+  assert.equal(opt.method,'post');
+  const body=JSON.parse(opt.payload);
+  assert.equal(body.properties.title,'Moodie TEST Fulfillment Receipts');
+  assert.equal(body.sheets[0].properties.gridProperties.columnCount,10);
+  return driveReply({spreadsheetId:receiptId});
+ }
+ if(url.startsWith('https://www.googleapis.com/drive/v3/files/'+receiptId+'?')){
+  return driveReply({id:receiptId,mimeType:'application/vnd.google-apps.spreadsheet',ownedByMe:true,trashed:false,shared:receiptShared,permissions:receiptShared?[{type:'anyone',role:'reader'}]:[{type:'user',role:'owner'}]});
+ }
+ if(url.startsWith('https://sheets.googleapis.com/v4/spreadsheets/'+receiptId+'?fields='))return driveReply({spreadsheetId:receiptId,sheets:[{properties:{title:'Test Receipts',gridProperties:{rowCount:101,columnCount:10}}}]});
+ if(url.startsWith('https://sheets.googleapis.com/v4/spreadsheets/'+receiptId+'/values/')){
+  if(opt.method==='put'){
+   assert.ok(url.endsWith('valueInputOption=RAW'));
+   const rows=JSON.parse(opt.payload).values;
+   assert.equal(rows.length,101);
+   receiptRows=rows.filter(r=>r.some(v=>v!==''));
+   receiptWrites++;
+   return driveReply({});
+  }
+  return driveReply({values:receiptRows});
+ }
+ return existingFetch(url,opt);
+};
+ctx.writeSavedRoute_(notificationRecord);
+const receiptView=ctx.loadSavedPilotRoute(),receiptInput={routeVersion:receiptView.routeVersion,confirm:true};
+actor='intruder@example.com';assert.throws(()=>ctx.publishPilotFulfillment(receiptInput),/Private driver access/);actor='owner@example.com';
+assert.throws(()=>ctx.publishPilotFulfillment({...receiptInput,confirm:false}),/confirmation/);
+row[4]='200 Example Way';assert.throws(()=>ctx.publishPilotFulfillment(receiptInput),/snapshot changed/);row[4]='100 Example Way';
+assert.equal(receiptWrites,0);
+const published=ctx.publishPilotFulfillment(receiptInput);
+assert.equal(published.count,1);
+assert.equal(published.spreadsheetId,receiptId);
+assert.equal(receiptRows[1][0],'TEST ONLY');
+assert.equal(receiptRows[1][2],'123');
+assert.equal(receiptRows[1][4],'delivered');
+assert.equal(receiptRows[1][6],'verified');
+assert.equal(receiptRows[1][7].length,43);
+assert.ok(!JSON.stringify(receiptRows).includes(current.orders[0].address));
+assert.ok(!JSON.stringify(receiptRows).includes(proof1.fileId));
+receiptShared=true;assert.throws(()=>ctx.publishPilotFulfillment(receiptInput),/unexpected sharing/);receiptShared=false;
+assert.equal(receiptWrites,1);
+const stableReceipt=receiptRows[1][8];
+ctx.publishPilotFulfillment(receiptInput);
+assert.equal(receiptRows[1][8],stableReceipt);
+receiptRows[1][1]='2027-01-12';
+assert.throws(()=>ctx.publishPilotFulfillment(receiptInput),/different cycle/);
+assert.equal(receiptWrites,2);
+assert.equal(JSON.stringify(propWrites),quotaBefore);
+console.log('Private receipt publication, readback, no PII, stable receipt, sharing and cycle gates passed.');
