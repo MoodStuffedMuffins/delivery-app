@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <base target="_top"><title>Moodie Route Planner</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}input[type=checkbox]{width:auto;margin-right:8px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700} .delivery-progress{background:#edf3ee;border-radius:10px;padding:12px;margin:12px 0}.delivery-progress progress{width:100%;height:12px;accent-color:#37664e}.delivery-state{margin:12px 0 4px;font-weight:700}.delivery-state.delivered{color:#37664e}.delivery-state.issue{color:#8e342a}.delivery-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.delivery-actions button{margin:0;font-size:14px;padding:10px}.delivery-actions .wide{grid-column:1/-1}.delivery-proof{padding:12px;border:1px solid #e0d5c9;border-radius:10px;margin:12px 0}.delivery-proof img{display:block;width:100%;max-height:320px;object-fit:contain;border-radius:8px;margin-top:10px;background:#eee7dd}.delivery-proof input{font-size:14px}.delivery-actions .outline{color:#482039;background:transparent;border:1px solid #b8a99d}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
+*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}input[type=checkbox]{width:auto;margin-right:8px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700} .delivery-progress{background:#edf3ee;border-radius:10px;padding:12px;margin:12px 0}.delivery-progress progress{width:100%;height:12px;accent-color:#37664e}.delivery-state{margin:12px 0 4px;font-weight:700}.delivery-state.delivered{color:#37664e}.delivery-state.issue{color:#8e342a}.delivery-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.delivery-actions button{margin:0;font-size:14px;padding:10px}.delivery-actions .wide{grid-column:1/-1}.test-notifications summary{font-weight:700;cursor:pointer;color:#482039}.test-email-preview{padding:14px;background:#edf3ee;border-radius:10px;margin-top:12px}.test-email-result{margin-top:12px;font-size:14px;white-space:pre-wrap}.delivery-proof{padding:12px;border:1px solid #e0d5c9;border-radius:10px;margin:12px 0}.delivery-proof img{display:block;width:100%;max-height:320px;object-fit:contain;border-radius:8px;margin-top:10px;background:#eee7dd}.delivery-proof input{font-size:14px}.delivery-actions .outline{color:#482039;background:transparent;border:1px solid #b8a99d}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
 </style></head>
 <body><main>
 <header><h1>Moodie Route Planner</h1><p>Plan Monday first. Use Tuesday when needed.</p></header>
@@ -38,7 +38,7 @@ function controls(){
  $('autoSaveLabel').hidden=!sheet;$('autoSave').disabled=busy||!sheet;
  const save=$('saveRoute');if(save)save.disabled=busy||!candidateId;
  document.querySelectorAll('.delivery-actions button').forEach(button=>button.disabled=busy||button.dataset.awaitPhoto==='true');
- document.querySelectorAll('.delivery-proof input').forEach(input=>input.disabled=busy);
+ document.querySelectorAll('.delivery-proof input,.test-notifications select,.test-notifications input,.test-notifications button').forEach(input=>input.disabled=busy);
 }
 function invalidate(){
  loaded=null;candidateId=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
@@ -132,15 +132,49 @@ function changeDelivery(data,stop,state,action,photo){
   google.script.run.withSuccessHandler(result=>finish(result,null)).withFailureHandler(error=>finish(null,error)).updatePilotDelivery({routeVersion:data.routeVersion,orderId:stop.orderId,expectedRevision:state.revision,action:action,photoBase64:action==='deliver'?photo:null});
  }catch(error){finish(null,error);}
 }
+function notificationPanel(data){
+ const section=el('section',null,'test-notifications'),details=el('details'),summary=el('summary','Test customer notifications');
+ details.append(summary,el('p','Send simulated delivery emails only to your configured Mood Muffins account. No customer address is used.','muted'));
+ const order=el('select'),event=el('select');order.id='testMailOrder';event.id='testMailEvent';
+ const stops=data.routes.flatMap(r=>r.stops);
+ stops.forEach(s=>{const option=el('option','Order #'+s.orderId+' · '+s.duos+' DUO(s)');option.value=s.orderId;order.append(option);});
+ data.notificationTemplates.forEach(t=>{const option=el('option',t.label);option.value=t.key;event.append(option);});
+ const orderLabel=el('label','Test order');orderLabel.htmlFor=order.id;const eventLabel=el('label','Notification');eventLabel.htmlFor=event.id;
+ const preview=el('div',null,'test-email-preview'),attachLabel=el('label'),attach=el('input');attach.type='checkbox';attach.id='testAttachPhoto';
+ attachLabel.append(attach,document.createTextNode(' Attach the saved private test proof photo'));
+ const send=el('button','Send test email to my account','secondary');send.type='button';
+ const result=el('div',null,'test-email-result');result.setAttribute('role','status');result.setAttribute('aria-live','polite');
+ function update(){
+  const t=data.notificationTemplates.find(t=>t.key===event.value)||data.notificationTemplates[0];
+  preview.replaceChildren(el('div','[TEST] '+t.headline,'muted'),el('h2',t.headline),el('p',t.message));
+  const state=data.deliveryProgress[order.value];attachLabel.hidden=t.key!=='delivered'||!state||state.status!=='delivered'||!state.proof;
+  if(attachLabel.hidden)attach.checked=false;
+  result.textContent='';
+ }
+ order.addEventListener('change',update);event.addEventListener('change',update);
+ send.addEventListener('click',()=>{
+  if(busy||!window.confirm('Send this TEST email to your configured Mood Muffins account'+(attach.checked?' with the private test proof attached':'')+'?'))return;
+  busy=true;controls();result.textContent='Sending test email…';
+  let settled=false;
+  const timer=setTimeout(()=>finish(null,new Error('Send was not confirmed. Check your inbox and spam before retrying.')),60000);
+  function finish(response,error){
+   if(settled)return;settled=true;clearTimeout(timer);busy=false;controls();
+   result.textContent=error?(error.message||String(error)):response&&response.sent?'Test email submitted to '+response.to+'. Check your inbox or spam folder.'+(response.attached?' Test photo attached.':''):'Unexpected email response. Check your inbox before retrying.';
+  }
+  try{google.script.run.withSuccessHandler(response=>finish(response,null)).withFailureHandler(error=>finish(null,error)).sendPilotNotification({routeVersion:data.routeVersion,orderId:order.value,event:event.value,attachProof:attach.checked,confirm:true});}catch(error){finish(null,error);}
+ });
+ details.append(orderLabel,order,eventLabel,event,preview,attachLabel,send,result);section.append(details);update();return section;
+}
 function showPlan(data,focusOrder){
  busy=false;candidateId=data.candidateId||null;controls();
  $('status').textContent=data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.savedAt?'Route calculated and saved for '+data.monday+'. Load saved route on your phone. Times are estimates.':data.saveError?data.saveError:data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
  const results=$('results');results.replaceChildren();
  if(data.routeVersion&&data.deliveryProgress){
   const states=Object.values(data.deliveryProgress),done=states.filter(x=>x.status==='delivered').length,issues=states.filter(x=>x.status==='issue').length;
-  const overview=el('section');overview.append(el('h2','Delivery progress'),el('p','TEST ONLY · No customer notifications or WooCommerce updates.','muted'));
+  const overview=el('section');overview.append(el('h2','Delivery progress'),el('p','TEST ONLY · No live customer notifications or WooCommerce updates.','muted'));
   const progress=el('div',null,'delivery-progress'),bar=el('progress');bar.max=states.length;bar.value=done;bar.setAttribute('aria-label','Delivered stops');
   progress.append(el('strong',done+' of '+states.length+' stops delivered'),bar,el('div',(states.length-done)+' remaining · '+issues+' issue(s)','muted'));overview.append(progress);results.append(overview);
+  if(Array.isArray(data.notificationTemplates)&&data.notificationTemplates.length)results.append(notificationPanel(data));
  }
  for(const r of data.routes){
   const box=el('section');box.append(el('h2',r.day+' · '+r.stops.length+' stops'));
