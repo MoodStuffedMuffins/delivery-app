@@ -263,3 +263,62 @@ assert.equal(JSON.stringify(propWrites),quotaBefore);
 ctx.clearSavedPilotRoute();
 assert.throws(()=>ctx.loadSavedPilotRoute(),/No saved test route/);
 console.log('Delivery status, cross-device revisions, private Drive checks, upload failures, proof checksum, identical retry, and no optimization quota use passed.');
+
+// Notifications use only the configured owner. Customer addresses are never inputs.
+const priorDriveFetch=ctx.UrlFetchApp.fetch;
+ctx.UrlFetchApp.fetch=(url,opt)=>{
+ const file=drivePhotos.find(f=>url.startsWith('https://www.googleapis.com/drive/v3/files/'+f.id+'?'));
+ if(file){
+  if(url.endsWith('?alt=media'))return {getResponseCode:()=>200,getContent:()=>Array.from(fakePhoto)};
+  return driveReply(file);
+ }
+ return priorDriveFetch(url,opt);
+};
+ctx.Utilities.newBlob=(b,type,name)=>({getDataAsString:()=>Buffer.from(b).toString('utf8'),getBytes:()=>Array.from(Buffer.from(b)),getName:()=>name,getContentType:()=>type});
+const sentMessages=[];let mailQuota=10,mailThrows=false;
+ctx.MailApp={getRemainingDailyQuota:()=>mailQuota,sendEmail:message=>{if(mailThrows)throw new Error('simulation');sentMessages.push(message);}};
+const notificationRecord={mode:'TEST ONLY',monday:'2027-01-11',fingerprint:current.fingerprint,calculatedAt:'2026-12-31T06:00:00Z',savedAt:'2026-12-31T06:01:00Z',plan:complete,deliveryProgress:{'123':{status:'delivered',updatedAt:'2026-12-31T07:00:00Z',revision:4,proof:proof1}}};
+ctx.writeSavedRoute_(notificationRecord);
+const notificationRoute=ctx.loadSavedPilotRoute();
+assert.equal(notificationRoute.notificationTemplates.length,3);
+const sendInput={routeVersion:notificationRoute.routeVersion,orderId:'123',event:'on_way',confirm:true,attachProof:false,to:'customer@example.com'};
+actor='intruder@example.com';
+assert.throws(()=>ctx.sendPilotNotification(sendInput),/Private driver access/);
+actor='owner@example.com';
+assert.throws(()=>ctx.sendPilotNotification({...sendInput,confirm:false}),/confirmation/);
+assert.throws(()=>ctx.sendPilotNotification({...sendInput,orderId:'444'}),/not in the saved route/);
+assert.throws(()=>ctx.sendPilotNotification({...sendInput,routeVersion:'old'}),/current saved test route/);
+assert.throws(()=>ctx.sendPilotNotification({...sendInput,event:'bad'}),/valid test order/);
+assert.throws(()=>ctx.sendPilotNotification({...sendInput,attachProof:true}),/only be attached/);
+row[4]='200 Example Way';
+assert.throws(()=>ctx.sendPilotNotification(sendInput),/snapshot changed/);
+row[4]='100 Example Way';
+mailQuota=0;
+assert.throws(()=>ctx.sendPilotNotification(sendInput),/Daily test email limit/);
+mailQuota=10;
+assert.equal(sentMessages.length,0);
+assert.equal(ctx.sendPilotNotification(sendInput).sent,true);
+assert.equal(sentMessages[0].to,'owner@example.com');
+assert.equal(sentMessages[0].subject,'[TEST] Your Moodies are on the way.');
+assert.ok(sentMessages[0].body.includes('TEST ONLY'));
+assert.ok(!sentMessages[0].body.includes(current.orders[0].address));
+assert.ok(sentMessages[0].htmlBody.includes('Every Mood Has Layers.'));
+assert.throws(()=>ctx.sendPilotNotification(sendInput),/already attempted/);
+assert.equal(ctx.sendPilotNotification({...sendInput,event:'approaching'}).sent,true);
+assert.equal(ctx.sendPilotNotification({...sendInput,event:'delivered',attachProof:true}).attached,true);
+assert.equal(sentMessages.length,3);
+assert.equal(sentMessages[2].attachments[0].getName(),'TEST-order-123-proof.jpg');
+assert.equal(sentMessages[2].attachments[0].getContentType(),'image/jpeg');
+assert.deepEqual(Buffer.from(sentMessages[2].attachments[0].getBytes()),fakePhoto);
+assert.equal(JSON.stringify(propWrites),quotaBefore);
+// Simulate a new day and a provider error. Ambiguous attempts cannot auto-resend.
+savedStore.MOODIE_TEST_MAIL_DAILY=JSON.stringify({day:'2026-12-30',attempts:{}});
+mailThrows=true;
+assert.throws(()=>ctx.sendPilotNotification(sendInput),/send was not confirmed/);
+mailThrows=false;
+assert.throws(()=>ctx.sendPilotNotification(sendInput),/already attempted/);
+assert.equal(sentMessages.length,3);
+savedStore.MOODIE_TEST_MAIL_DAILY=JSON.stringify({day:'2026-12-31',attempts:{a:{},b:{},c:{},d:{},e:{},f:{}}});
+assert.throws(()=>ctx.sendPilotNotification({...sendInput,event:'approaching'}),/Daily test email limit/);
+ctx.clearSavedPilotRoute();
+console.log('Owner-only email, three templates, private proof attachment, quota, duplicate protection and explicit confirmation tests passed.');
