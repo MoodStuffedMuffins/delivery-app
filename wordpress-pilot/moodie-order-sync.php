@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Moodie Order Sync — Connection Pilot
- * Description: Private Google Sheets connection, eligibility preview, and optional scheduled local test-order snapshots.
- * Version: 0.3.0
+ * Description: Private Google Sheets connection, eligibility preview, optional scheduled local test-order snapshots, and read-only fulfillment receipt preview.
+ * Version: 0.4.0
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * Author: Mood Stuffed Muffins
@@ -16,7 +16,7 @@ function moodie_sync_pilot_options() {
 function moodie_sync_pilot_b64($s) {
     return rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
 }
-function moodie_sync_pilot_token($path) {
+function moodie_sync_pilot_token($path,$readonly=false) {
     $p = realpath($path);
     if (!$p || !is_file($p) || !is_readable($p) || filesize($p) > 65536) {
         throw new RuntimeException('Credentials file not found or unreadable by PHP.');
@@ -37,7 +37,7 @@ function moodie_sync_pilot_token($path) {
     $now = time();
     $header = moodie_sync_pilot_b64(wp_json_encode(array('alg'=>'RS256','typ'=>'JWT')));
     $claims = moodie_sync_pilot_b64(wp_json_encode(array(
-        'iss'=>$c['client_email'], 'scope'=>'https://www.googleapis.com/auth/spreadsheets',
+        'iss'=>$c['client_email'], 'scope'=>$readonly?'https://www.googleapis.com/auth/spreadsheets.readonly':'https://www.googleapis.com/auth/spreadsheets',
         'aud'=>'https://oauth2.googleapis.com/token', 'iat'=>$now, 'exp'=>$now+300
     )));
     $input = $header . '.' . $claims;
@@ -327,7 +327,7 @@ function moodie_sync_pilot_admin() {
         delete_transient('moodie_sync_pilot_notice_'.get_current_user_id());
         echo '<div class="notice notice-'.($notice['ok']?'success':'error').'"><p>'.esc_html($notice['text']).'</p></div>';
     }
-    echo '<div class="wrap"><h1>Moodie Order Sync — automatic test pilot</h1><p>Local pilot only. No live orders are exported. No checkout or fulfillment changes.</p>';
+    echo '<div class="wrap"><h1>Moodie Order Sync — local test pilot</h1><p>Local pilot only. No live orders are exported. No checkout or fulfillment changes.</p>';
     echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
     wp_nonce_field('moodie_sync_pilot_action');
     echo '<input type="hidden" name="action" value="moodie_sync_pilot_action"><table class="form-table">';
@@ -354,7 +354,9 @@ function moodie_sync_pilot_admin() {
         if ($active) echo '<button class="button" name="mode" value="auto_now">Run sync now</button> <button class="button" name="mode" value="auto_disable">Disable automatic sync</button>';
         echo '</p><p class="description">LocalWP must be running. Scheduled jobs may wait for a site visit; this is not a production dispatch or guaranteed instant sync.</p>';
     }
-    echo '</form></div>';
+    echo '</form>';
+    if (moodie_sync_pilot_local()) moodie_sync_pilot_fulfillment_admin($o);
+    echo '</div>';
 }
 add_action('admin_post_moodie_sync_pilot_action',function(){
     if (!current_user_can('manage_options')) wp_die('Forbidden','',array('response'=>403));
@@ -407,3 +409,127 @@ add_action('admin_post_moodie_sync_pilot_action',function(){
 });
 
 
+
+// 0.4.0: Read-only preview of the driver's private test fulfillment receipts.
+// This version intentionally never updates an order status, sends email, or
+// changes the existing order export. Only the administrator can preview.
+function moodie_sync_pilot_receipt_headers() {
+    return array('Mode','Cutoff Tuesday','Order ID','DUOs','Status','Delivered UTC','Proof','Order digest','Receipt ID','Published UTC');
+}
+function moodie_sync_pilot_receipt_time($value) {
+    if (!is_string($value) || !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/D',$value)) {
+        throw new RuntimeException('Invalid UTC timestamp in receipt. Preview blocked.');
+    }
+    $dt=DateTimeImmutable::createFromFormat('!Y-m-d\TH:i:s.v\Z',$value,new DateTimeZone('UTC'));
+    if (!$dt || $dt->format('Y-m-d\TH:i:s.v\Z')!==$value) throw new RuntimeException('Invalid receipt timestamp.');
+    return $dt->getTimestamp();
+}
+function moodie_sync_pilot_receipt_parse($values,$cycle,$now) {
+    if (!is_array($values) || !$values || $values[0]!==moodie_sync_pilot_receipt_headers() || count($values)>101) {
+        throw new RuntimeException('Unexpected fulfillment receipt headers or dimensions.');
+    }
+    $orders=array();$seen=array();
+    foreach (array_slice($values,1) as $row) {
+        if (!is_array($row) || count($row)!==10 || $row[0]!=='TEST ONLY' || $row[1]!==$cycle ||
+            !is_string($row[2]) || !preg_match('/^[1-9][0-9]{0,9}$/D',$row[2]) ||
+            !is_int($row[3]) || $row[3]<1 || $row[4]!=='delivered' || $row[6]!=='verified' ||
+            !is_string($row[7]) || !preg_match('/^[A-Za-z0-9_-]{43}$/D',$row[7]) ||
+            !is_string($row[8]) || !preg_match('/^[A-Za-z0-9_-]{43}$/D',$row[8])) {
+            throw new RuntimeException('Invalid, non-test, unverified, or wrong-cycle fulfillment receipt. Preview blocked.');
+        }
+        if (isset($orders[$row[2]]) || isset($seen[$row[8]])) throw new RuntimeException('Duplicate test order or receipt ID. Preview blocked.');
+        $delivered=moodie_sync_pilot_receipt_time($row[5]);
+        $published=moodie_sync_pilot_receipt_time($row[9]);
+        if ($delivered>$published || $published>$now+300 || $published<$now-DAY_IN_SECONDS) {
+            throw new RuntimeException('Test receipt is stale or has inconsistent timestamps. Republish from the planner.');
+        }
+        $seen[$row[8]]=true;$orders[$row[2]]=$row;
+    }
+    return $orders;
+}
+function moodie_sync_pilot_js_trim($value) {
+    // JavaScript String.trim's whitespace set, including BOM, but not NEL.
+    $ws='[\\x{0009}-\\x{000D}\\x{0020}\\x{00A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}]';
+    $out=preg_replace('/^'.$ws.'+|'.$ws.'+$/u','',(string)$value);
+    if ($out===null) throw new RuntimeException('Order address text could not be normalized.');
+    return $out;
+}
+function moodie_sync_pilot_receipt_digest($cycle,$row) {
+    // Mirror the planner's exact canonical JSON array and SHA-256 base64url digest.
+    $fields=array_map('moodie_sync_pilot_js_trim',array_slice($row,4,6));
+    list($street,$unit,$city,$state,$zip,$country)=$fields;
+    if (!$street || !$city || !preg_match('/^[A-Z]{2}$/D',$state) || !preg_match('/^\d{5}(?:-\d{4})?$/D',$zip) || $country!=='US') {
+        throw new RuntimeException('Local order has incomplete delivery address.');
+    }
+    $address=implode(', ',array_values(array_filter(array($street,$unit,$city,$state.' '.$zip,$country),function($v){return $v!=='';})));
+    $json=wp_json_encode(array($cycle,(string)$row[2],(int)$row[3],$address),JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_LINE_TERMINATORS);
+    if (!is_string($json)) throw new RuntimeException('Local order digest could not be calculated.');
+    return moodie_sync_pilot_b64(hash('sha256',$json,true));
+}
+function moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids) {
+    if (!moodie_sync_pilot_local()) throw new RuntimeException('Fulfillment preview is local test only.');
+    if (!mo_ops_valid_date($cycle)) throw new RuntimeException('Choose a valid cutoff Tuesday.');
+    if ($receipt_id===$o['sheet_id']) throw new RuntimeException('Use the separate fulfillment receipt spreadsheet, not the order snapshot.');
+    // The same service account is a Viewer of the new file. Request a read-only
+    // OAuth token even though the account is an Editor of the original snapshot.
+    $token=moodie_sync_pilot_token($o['key_path'],true);
+    $range=rawurlencode("'Test Receipts'!A1:J101");
+    $read=moodie_sync_pilot_req($receipt_id,$token,'GET','/values/'.$range.'?valueRenderOption=UNFORMATTED_VALUE');
+    $receipts=moodie_sync_pilot_receipt_parse($read['values']??array(),$cycle,time());
+    $local=moodie_sync_pilot_test_values($cycle,$ids,false);
+    $eligible=array();
+    foreach (array_slice($local,1) as $row) $eligible[(string)$row[2]]=$row;
+    $results=array();$matched=0;
+    foreach ($ids as $id) {
+        $receipt=$receipts[(string)$id]??null;
+        $row=$eligible[(string)$id]??null;
+        if (!$receipt) { $reason='No published receipt for this selected test order.'; }
+        elseif (!$row) { $reason='Local order is not eligible (status, payment, reservation, refund, review, or cycle).'; }
+        elseif ($receipt[3]!==$row[3] || !hash_equals($receipt[7],moodie_sync_pilot_receipt_digest($cycle,$row))) {
+            $reason='Local order quantity or delivery address differs from the receipt.';
+        } else { $reason='Matched — eligible local Test Payment order and verified receipt.';$matched++; }
+        $results[]=array('id'=>$id,'result'=>$reason);
+    }
+    return array('matched'=>$matched,'selected'=>count($ids),'unselected'=>count(array_diff(array_keys($receipts),$ids)),'rows'=>$results);
+}
+function moodie_sync_pilot_fulfillment_admin($o) {
+    $config=get_option('moodie_sync_pilot_fulfillment_config',array());
+    if (!is_array($config)) $config=array();
+    $result=get_transient('moodie_sync_pilot_fulfillment_result_'.get_current_user_id());
+    if ($result) {
+        delete_transient('moodie_sync_pilot_fulfillment_result_'.get_current_user_id());
+        echo '<div class="notice notice-'.(!empty($result['ok'])?'success':'warning').'"><p>'.esc_html($result['message']).'</p></div>';
+    }
+    echo '<hr><h2>Fulfillment receipt preview (local test only)</h2><p>Read-only validation against WooCommerce. Requires the separate private Test Receipts spreadsheet shared Viewer-only with the existing service account. No orders are completed or emails sent.</p>';
+    echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
+    wp_nonce_field('moodie_sync_pilot_fulfillment_action');
+    echo '<input type="hidden" name="action" value="moodie_sync_pilot_fulfillment_action">';
+    echo '<table class="form-table"><tr><th><label for="receipt_sheet_id">Receipt spreadsheet ID</label></th><td><input class="regular-text" id="receipt_sheet_id" name="receipt_sheet_id" required value="'.esc_attr($config['receipt_sheet_id']??'').'"><p class="description">Use the ID from the separate Moodie TEST Fulfillment Receipts spreadsheet.</p></td></tr>';
+    echo '<tr><th><label for="receipt_cycle">Cutoff Tuesday</label></th><td><input type="date" id="receipt_cycle" name="receipt_cycle" required value="'.esc_attr($config['cycle']??($o['cycle']??'')).'"></td></tr>';
+    echo '<tr><th><label for="receipt_ids">Explicit local test order IDs</label></th><td><input id="receipt_ids" name="receipt_ids" class="regular-text" maxlength="1200" required value="'.esc_attr(implode(', ',$config['ids']??array())).'"></td></tr></table>';
+    echo '<p><button class="button button-primary" type="submit">Read and validate test receipts</button></p></form>';
+    if (!empty($result['rows'])) {
+        echo '<table class="widefat striped"><thead><tr><th>Order</th><th>Preview result</th></tr></thead><tbody>';
+        foreach ($result['rows'] as $row) echo '<tr><td>#'.esc_html((string)$row['id']).'</td><td>'.esc_html($row['result']).'</td></tr>';
+        echo '</tbody></table>';
+    }
+}
+add_action('admin_post_moodie_sync_pilot_fulfillment_action',function(){
+    if (!current_user_can('manage_options') || !moodie_sync_pilot_local()) wp_die('Forbidden','',array('response'=>403));
+    check_admin_referer('moodie_sync_pilot_fulfillment_action');
+    $result=array('ok'=>false,'message'=>'Receipt preview failed.');
+    try {
+        $o=moodie_sync_pilot_options();
+        $receipt_id=isset($_POST['receipt_sheet_id'])&&is_string($_POST['receipt_sheet_id'])?trim(sanitize_text_field(wp_unslash($_POST['receipt_sheet_id']))):'';
+        $cycle=isset($_POST['receipt_cycle'])&&is_string($_POST['receipt_cycle'])?trim(sanitize_text_field(wp_unslash($_POST['receipt_cycle']))):'';
+        if (!preg_match('/^[A-Za-z0-9_-]{15,150}$/D',$receipt_id) || empty($o['key_path']) || empty($o['sheet_id'])) throw new RuntimeException('Configure the original connection and enter a valid separate receipt spreadsheet ID.');
+        $ids=moodie_sync_pilot_test_ids(isset($_POST['receipt_ids'])&&is_string($_POST['receipt_ids'])?wp_unslash($_POST['receipt_ids']):'');
+        update_option('moodie_sync_pilot_fulfillment_config',array('receipt_sheet_id'=>$receipt_id,'cycle'=>$cycle,'ids'=>$ids),false);
+        $preview=moodie_sync_pilot_lock(function()use($o,$receipt_id,$cycle,$ids){return moodie_sync_pilot_fulfillment_preview($o,$receipt_id,$cycle,$ids);});
+        $result=array('ok'=>$preview['matched']===$preview['selected'],'rows'=>$preview['rows'],
+            'message'=>sprintf('Read-only fulfillment preview: %d of %d selected test order(s) matched; %d unselected receipt(s) ignored. No WooCommerce orders changed.',$preview['matched'],$preview['selected'],$preview['unselected']));
+    } catch (RuntimeException $e) { $result['message']=$e->getMessage(); }
+      catch (Throwable $e) { $result['message']='Unexpected receipt preview error. No WooCommerce orders changed.'; }
+    set_transient('moodie_sync_pilot_fulfillment_result_'.get_current_user_id(),$result,120);
+    wp_safe_redirect(admin_url('admin.php?page=moodie-order-sync-pilot'));exit;
+});
