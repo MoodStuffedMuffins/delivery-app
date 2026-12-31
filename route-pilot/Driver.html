@@ -4,12 +4,12 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <base target="_top"><title>Moodie Route Planner</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}input[type=checkbox]{width:auto;margin-right:8px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700} .delivery-progress{background:#edf3ee;border-radius:10px;padding:12px;margin:12px 0}.delivery-progress progress{width:100%;height:12px;accent-color:#37664e}.delivery-state{margin:12px 0 4px;font-weight:700}.delivery-state.delivered{color:#37664e}.delivery-state.issue{color:#8e342a}.delivery-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.delivery-actions button{margin:0;font-size:14px;padding:10px}.delivery-actions .wide{grid-column:1/-1}.delivery-actions .outline{color:#482039;background:transparent;border:1px solid #b8a99d}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
+*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}input[type=checkbox]{width:auto;margin-right:8px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700} .delivery-progress{background:#edf3ee;border-radius:10px;padding:12px;margin:12px 0}.delivery-progress progress{width:100%;height:12px;accent-color:#37664e}.delivery-state{margin:12px 0 4px;font-weight:700}.delivery-state.delivered{color:#37664e}.delivery-state.issue{color:#8e342a}.delivery-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.delivery-actions button{margin:0;font-size:14px;padding:10px}.delivery-actions .wide{grid-column:1/-1}.delivery-proof{padding:12px;border:1px solid #e0d5c9;border-radius:10px;margin:12px 0}.delivery-proof img{display:block;width:100%;max-height:320px;object-fit:contain;border-radius:8px;margin-top:10px;background:#eee7dd}.delivery-proof input{font-size:14px}.delivery-actions .outline{color:#482039;background:transparent;border:1px solid #b8a99d}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
 </style></head>
 <body><main>
 <header><h1>Moodie Route Planner</h1><p>Plan Monday first. Use Tuesday when needed.</p></header>
-<section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. It will be checked against the current test-order snapshot.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button><button class="secondary" type="button" id="checkSave">Check route saving (no optimization)</button></section>
-<form id="planner"><h2>Route settings</h2><p class="muted">Private pilot — test addresses only. Test delivery status is stored only in this planner. No live orders, messages or WooCommerce status changes.</p>
+<section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. It will be checked against the current test-order snapshot.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button><button class="secondary" type="button" id="checkSave">Check route saving (no optimization)</button><button class="secondary" type="button" id="checkProof">Check private photo storage</button></section>
+<form id="planner"><h2>Route settings</h2><p class="muted">Private pilot — test addresses only. Test delivery status stays in this planner; proof photos are stored privately in Google Drive. No live orders, messages or WooCommerce status changes.</p>
 <label for="monday">Delivery Monday</label><input id="monday" type="date" required>
 <label for="origin">Departure address</label><input id="origin" required maxlength="300" autocomplete="off" placeholder="Street, city, state, ZIP">
 <label for="destination">Return address (optional)</label><input id="destination" maxlength="300" autocomplete="off" placeholder="Same as departure if blank">
@@ -34,10 +34,11 @@ function controls(){
  $('load').disabled=busy||!$('monday').value;
  $('source').disabled=busy;$('monday').disabled=busy;
  $('submit').disabled=busy||(sheet&&!loaded);
- $('restore').disabled=busy;$('clearSaved').disabled=busy;$('checkSave').disabled=busy;
+ $('restore').disabled=busy;$('clearSaved').disabled=busy;$('checkSave').disabled=busy;$('checkProof').disabled=busy;
  $('autoSaveLabel').hidden=!sheet;$('autoSave').disabled=busy||!sheet;
  const save=$('saveRoute');if(save)save.disabled=busy||!candidateId;
- document.querySelectorAll('.delivery-actions button').forEach(button=>button.disabled=busy);
+ document.querySelectorAll('.delivery-actions button').forEach(button=>button.disabled=busy||button.dataset.awaitPhoto==='true');
+ document.querySelectorAll('.delivery-proof input').forEach(input=>input.disabled=busy);
 }
 function invalidate(){
  loaded=null;candidateId=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
@@ -77,17 +78,48 @@ $('checkSave').addEventListener('click',()=>{
   $('status').scrollIntoView({block:'start'});
  });
 });
+$('checkProof').addEventListener('click',()=>{
+ if(busy)return;
+ busy=true;controls();$('status').textContent='Checking private Drive photo storage…';$('status').scrollIntoView({block:'start'});
+ let settled=false;
+ const timer=setTimeout(()=>finish(null,new Error('Drive storage check did not respond. Retry the storage check; no optimization used.')),30000);
+ function finish(data,error){
+  if(settled)return;settled=true;clearTimeout(timer);
+  if(error){failure(error);return;}
+  busy=false;controls();$('status').textContent=data&&data.private===true?'Private photo storage verified: Moodie TEST Delivery Proof. No optimization attempt used.':'Unexpected Drive storage response.';
+ }
+ try{google.script.run.withSuccessHandler(data=>finish(data,null)).withFailureHandler(err=>finish(null,err)).checkPilotProofStorage();}
+ catch(err){finish(null,err);}
+});
+async function prepareProof(file){
+ if(!file||!file.type.startsWith('image/')||file.size>25*1024*1024)throw new Error('Choose an image smaller than 25 MB.');
+ const url=URL.createObjectURL(file);
+ try{
+  const img=new Image();
+  await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=()=>reject(new Error('Could not open this image. Use a JPEG or PNG image.'));img.src=url;});
+  const scale=Math.min(1,1600/Math.max(img.naturalWidth,img.naturalHeight));
+  const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+  const ctx=canvas.getContext('2d');if(!ctx)throw new Error('Image processing is unavailable.');
+  ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);
+  // Re-encode in the browser to resize and avoid transmitting original EXIF metadata.
+  const prefix='data:image/jpeg;base64,';
+  let output=canvas.toDataURL('image/jpeg',0.82);
+  if(output.length-prefix.length>Math.ceil(2*1024*1024/3)*4)output=canvas.toDataURL('image/jpeg',0.55);
+  if(!output.startsWith(prefix)||output.length-prefix.length>Math.ceil(2*1024*1024/3)*4)throw new Error('Photo is too large after compression. Try another photo.');
+  return {dataUrl:output,base64:output.slice(prefix.length)};
+ }finally{URL.revokeObjectURL(url);}
+}
 const stateLabels={pending:'Pending',out_for_delivery:'Out for delivery',delivered:'Delivered',issue:'Delivery issue'};
 function formatDeliveryTime(value){
  return new Date(value).toLocaleString('en-US',{timeZone:'America/Chicago',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})+' CT';
 }
-function changeDelivery(data,stop,state,action){
+function changeDelivery(data,stop,state,action,photo){
  if(busy)return;
- if(action==='deliver'&&!window.confirm('Mark order #'+stop.orderId+' delivered for this TEST route only?'))return;
- if(action==='reset'&&!window.confirm('Reset the test delivery status for this order?'))return;
- busy=true;controls();$('status').textContent='Saving test delivery status…';
+ if(action==='deliver'&&(!photo||!window.confirm('Save this private test photo and mark order #'+stop.orderId+' delivered?')))return;
+ if(action==='reset'&&!window.confirm('Reset the test delivery status? Any existing proof photo remains in private Drive.'))return;
+ busy=true;controls();$('status').textContent=action==='deliver'?'Uploading and verifying private test photo…':'Saving test delivery status…';
  let settled=false;
- const timer=setTimeout(()=>finish(null,new Error('No response. Load saved route to verify the status before retrying.')),30000);
+ const timer=setTimeout(()=>finish(null,new Error('No response. Load saved route to verify the status before retrying.')),60000);
  function finish(result,error){
   if(settled)return;settled=true;clearTimeout(timer);
   if(error){
@@ -97,7 +129,7 @@ function changeDelivery(data,stop,state,action){
   $('status').textContent='Test delivery status saved. No customer message or WooCommerce update sent.';
  }
  try{
-  google.script.run.withSuccessHandler(result=>finish(result,null)).withFailureHandler(error=>finish(null,error)).updatePilotDelivery({routeVersion:data.routeVersion,orderId:stop.orderId,expectedRevision:state.revision,action:action});
+  google.script.run.withSuccessHandler(result=>finish(result,null)).withFailureHandler(error=>finish(null,error)).updatePilotDelivery({routeVersion:data.routeVersion,orderId:stop.orderId,expectedRevision:state.revision,action:action,photoBase64:action==='deliver'?photo:null});
  }catch(error){finish(null,error);}
 }
 function showPlan(data,focusOrder){
@@ -125,13 +157,33 @@ function showPlan(data,focusOrder){
     stop.append(el('div',stateLabels[state.status], 'delivery-state '+state.status));
     if(state.updatedAt)stop.append(el('div',(state.status==='delivered'?'Delivered: ':'Updated: ')+formatDeliveryTime(state.updatedAt),'muted'));
     const actions=el('div',null,'delivery-actions');
-    function addAction(label,action,cls){const button=el('button',label,cls);button.type='button';button.addEventListener('click',()=>changeDelivery(data,s,state,action));actions.append(button);}
+    let photo=null;
+    function addAction(label,action,cls){const button=el('button',label,cls);button.type='button';button.addEventListener('click',()=>changeDelivery(data,s,state,action,photo&&photo.base64));actions.append(button);return button;}
     if(state.status==='pending'||state.status==='issue')addAction('Start delivery','start','secondary wide');
     if(state.status!=='delivered'){
-     addAction('Mark delivered','deliver','secondary');
-     if(state.status!=='issue')addAction('Delivery issue','issue','outline');
+     const panel=el('div',null,'delivery-proof'),label=el('label','Take delivery photo (TEST ONLY)');label.htmlFor='proof-'+s.orderId;
+     const input=el('input');input.id=label.htmlFor;input.type='file';input.accept='image/*';input.setAttribute('capture','environment');
+     const preview=el('img');preview.alt='Review your test delivery photo';preview.hidden=true;
+     const help=el('p','Use a test object or package only. Review the image before confirming.','muted');
+     panel.append(label,input,help,preview);
+     const confirm=addAction('Save photo & mark delivered','deliver','secondary wide');confirm.dataset.awaitPhoto='true';
+     input.addEventListener('change',async()=>{
+      photo=null;preview.hidden=true;preview.removeAttribute('src');confirm.dataset.awaitPhoto='true';controls();
+      if(!input.files||!input.files[0])return;
+      busy=true;controls();help.textContent='Preparing image…';
+      try{photo=await prepareProof(input.files[0]);preview.src=photo.dataUrl;preview.hidden=false;confirm.dataset.awaitPhoto='false';help.textContent='Review the photo, then save and mark delivered.';}
+      catch(err){help.textContent=err.message||'Unable to prepare photo.';input.value='';}
+      finally{busy=false;controls();}
+     });
+     if(state.status!=='issue')addAction('Delivery issue','issue','outline wide');
+     if(state.status!=='pending')addAction('Reset test status','reset','outline wide');
+     stop.append(panel);
+    }else{
+     if(state.proof&&/^[A-Za-z0-9_-]{10,200}$/.test(state.proof.fileId)){
+      const proofLink=el('a','View private proof photo','nav');proofLink.target='_blank';proofLink.rel='noopener noreferrer';proofLink.href='https://drive.google.com/file/d/'+encodeURIComponent(state.proof.fileId)+'/view';stop.append(proofLink);
+     }else stop.append(el('p','No proof photo — delivered before the photo pilot.','muted'));
+     addAction('Reset test status','reset','outline wide');
     }
-    if(state.status!=='pending')addAction('Reset test status','reset','outline wide');
     stop.append(actions);
    }
    box.append(stop);
@@ -158,7 +210,7 @@ $('restore').addEventListener('click',()=>{
  google.script.run.withSuccessHandler(showPlan).withFailureHandler(failure).loadSavedPilotRoute();
 });
 $('clearSaved').addEventListener('click',()=>{
- if(busy||!window.confirm('Clear the saved test route AND its test delivery progress from your account?'))return;
+ if(busy||!window.confirm('Clear the saved test route AND its test delivery progress? Existing private Drive photos will remain.'))return;
  busy=true;candidateId=null;controls();$('results').replaceChildren();$('status').textContent='Clearing saved route…';
  google.script.run.withSuccessHandler(()=>{busy=false;controls();$('status').textContent='Saved test route cleared.';}).withFailureHandler(failure).clearSavedPilotRoute();
 });
