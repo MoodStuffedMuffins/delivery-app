@@ -4,11 +4,11 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <base target="_top"><title>Moodie Route Planner</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
+*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}input[type=checkbox]{width:auto;margin-right:8px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
 </style></head>
 <body><main>
 <header><h1>Moodie Route Planner</h1><p>Plan Monday first. Use Tuesday when needed.</p></header>
-<section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. It will be checked against the current test-order snapshot.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button></section>
+<section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. It will be checked against the current test-order snapshot.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button><button class="secondary" type="button" id="checkSave">Check route saving (no optimization)</button></section>
 <form id="planner"><h2>Route settings</h2><p class="muted">Private pilot — test addresses only. No live orders, messages, or delivery status updates.</p>
 <label for="monday">Delivery Monday</label><input id="monday" type="date" required>
 <label for="origin">Departure address</label><input id="origin" required maxlength="300" autocomplete="off" placeholder="Street, city, state, ZIP">
@@ -19,6 +19,7 @@
 <label for="source">Delivery address source</label><select id="source"><option value="sheet">WooCommerce test orders (Google Sheets)</option><option value="manual">Manual test addresses</option></select>
 <div id="sheetControls"><button class="secondary" type="button" id="load">Load test orders for selected Monday</button><div id="importPreview" class="import-preview" role="status" aria-live="polite">Choose a delivery Monday, then load test orders.</div></div>
 <div id="manualControls" hidden><label for="addresses">Delivery addresses — one per line</label><textarea id="addresses" placeholder="Enter full test addresses, up to 36."></textarea></div>
+<label id="autoSaveLabel"><input type="checkbox" id="autoSave"> Save complete test route automatically (replaces previous saved route)</label>
 <button id="submit" type="submit">Optimize delivery routes</button></form>
 <section id="status" role="status" aria-live="polite"></section><div id="results"></div>
 </main>
@@ -33,14 +34,15 @@ function controls(){
  $('load').disabled=busy||!$('monday').value;
  $('source').disabled=busy;$('monday').disabled=busy;
  $('submit').disabled=busy||(sheet&&!loaded);
- $('restore').disabled=busy;$('clearSaved').disabled=busy;
+ $('restore').disabled=busy;$('clearSaved').disabled=busy;$('checkSave').disabled=busy;
+ $('autoSaveLabel').hidden=!sheet;$('autoSave').disabled=busy||!sheet;
  const save=$('saveRoute');if(save)save.disabled=busy||!candidateId;
 }
 function invalidate(){
  loaded=null;candidateId=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
 }
 function failure(err){
- busy=false;controls();$('status').textContent=err.message||'Request failed.';
+ busy=false;controls();$('status').textContent=(err&&err.message)||String(err||'Request failed.');
 }
 $('source').addEventListener('change',invalidate);$('monday').addEventListener('change',invalidate);
 $('load').addEventListener('click',()=>{
@@ -52,9 +54,31 @@ $('load').addEventListener('click',()=>{
   const list=el('ul');data.orders.forEach(o=>list.append(el('li','#'+o.orderId+' · '+o.duos+' DUO(s) · '+o.address)));panel.append(list);
  }).withFailureHandler(err=>{loaded=null;$('importPreview').textContent='No orders loaded.';failure(err);}).loadPilotOrders(monday);
 });
+// Some client-side RPC exceptions occur before a request reaches Apps Script.
+function saveRequest(arg,onSuccess){
+ let settled=false;
+ const timer=setTimeout(()=>{
+  if(settled)return;settled=true;
+  failure(new Error('Saving request did not respond. Check Load saved route before retrying; do not recalculate.'));
+ },30000);
+ function finish(fn,value){if(settled)return;settled=true;clearTimeout(timer);fn(value);}
+ try{
+  const runner=google.script.run.withSuccessHandler(data=>finish(onSuccess,data)).withFailureHandler(err=>finish(failure,err));
+  runner.savePilotRoute(String(arg));
+ }catch(err){finish(failure,new Error('Saving request could not start: '+(err.message||err)));}
+}
+$('checkSave').addEventListener('click',()=>{
+ if(busy)return;
+ busy=true;controls();$('status').textContent='Checking route saving…';$('status').scrollIntoView({block:'start'});
+ saveRequest('storage-check',meta=>{
+  busy=false;controls();
+  $('status').textContent=meta&&meta.storageChecked?'Route saving check passed. No optimization attempt used.':'Unexpected storage check response. Verify the deployed code version.';
+  $('status').scrollIntoView({block:'start'});
+ });
+});
 function showPlan(data){
  busy=false;candidateId=data.candidateId||null;controls();
- $('status').textContent=data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
+ $('status').textContent=data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.savedAt?'Route calculated and saved for '+data.monday+'. Load saved route on your phone. Times are estimates.':data.saveError?data.saveError:data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
  const results=$('results');results.replaceChildren();
  for(const r of data.routes){
   const box=el('section');box.append(el('h2',r.day+' · '+r.stops.length+' stops'));
@@ -74,10 +98,10 @@ function showPlan(data){
   save.addEventListener('click',()=>{
    if(busy||!candidateId)return;
    busy=true;controls();$('status').textContent='Saving and rechecking test orders…';
-   google.script.run.withSuccessHandler(meta=>{
+   saveRequest(candidateId,meta=>{
     busy=false;candidateId=null;controls();$('status').textContent='Saved '+meta.count+' stop(s) for '+meta.monday+'. Open the same app on your phone and select Load saved route.';
     save.textContent='Route saved';
-   }).withFailureHandler(failure).savePilotRoute(candidateId);
+   });
   });
  }
  if(data.restored)$('status').scrollIntoView({block:'start'});
@@ -95,7 +119,7 @@ $('planner').addEventListener('submit',e=>{
  e.preventDefault();if(busy)return;
  const source=$('source').value;if(source==='sheet'&&!loaded)return;
  const input={source:source};['monday','origin','destination','monStart','monEnd','tueStart','tueEnd','serviceMinutes','addresses'].forEach(k=>input[k]=$(k).value);
- if(source==='sheet'){input.addresses='';input.fingerprint=loaded.fingerprint;}
+ if(source==='sheet'){input.addresses='';input.fingerprint=loaded.fingerprint;input.saveAfterCalculation=$('autoSave').checked;}
  candidateId=null;busy=true;controls();$('results').replaceChildren();$('status').textContent='Calculating routes…';
  google.script.run.withSuccessHandler(showPlan).withFailureHandler(err=>{
   if(source==='sheet'){loaded=null;$('importPreview').textContent='Reload test orders before retrying.';}
