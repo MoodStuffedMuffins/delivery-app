@@ -8,6 +8,7 @@
 </style></head>
 <body><main>
 <header><h1>Moodie Route Planner</h1><p>Plan Monday first. Use Tuesday when needed.</p></header>
+<section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. It will be checked against the current test-order snapshot.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button></section>
 <form id="planner"><h2>Route settings</h2><p class="muted">Private pilot — test addresses only. No live orders, messages, or delivery status updates.</p>
 <label for="monday">Delivery Monday</label><input id="monday" type="date" required>
 <label for="origin">Departure address</label><input id="origin" required maxlength="300" autocomplete="off" placeholder="Street, city, state, ZIP">
@@ -24,7 +25,7 @@
 <script>
 const $=id=>document.getElementById(id);
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;};
-let loaded=null,busy=false;
+let loaded=null,busy=false,candidateId=null;
 function controls(){
  const sheet=$('source').value==='sheet';
  $('sheetControls').hidden=!sheet;$('manualControls').hidden=sheet;
@@ -32,9 +33,11 @@ function controls(){
  $('load').disabled=busy||!$('monday').value;
  $('source').disabled=busy;$('monday').disabled=busy;
  $('submit').disabled=busy||(sheet&&!loaded);
+ $('restore').disabled=busy;$('clearSaved').disabled=busy;
+ const save=$('saveRoute');if(save)save.disabled=busy||!candidateId;
 }
 function invalidate(){
- loaded=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
+ loaded=null;candidateId=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
 }
 function failure(err){
  busy=false;controls();$('status').textContent=err.message||'Request failed.';
@@ -42,7 +45,7 @@ function failure(err){
 $('source').addEventListener('change',invalidate);$('monday').addEventListener('change',invalidate);
 $('load').addEventListener('click',()=>{
  const monday=$('monday').value;if(!monday)return;
- loaded=null;busy=true;controls();$('results').replaceChildren();$('status').textContent='';$('importPreview').textContent='Loading test orders…';
+ loaded=null;candidateId=null;busy=true;controls();$('results').replaceChildren();$('status').textContent='';$('importPreview').textContent='Loading test orders…';
  google.script.run.withSuccessHandler(data=>{
   loaded=data;busy=false;controls();
   const panel=$('importPreview');panel.replaceChildren(el('strong',data.orders.length+' test order(s) · '+data.duos+' DUOs'),el('p','Cutoff: '+data.cycle+' · Test snapshot only','muted'));
@@ -50,7 +53,8 @@ $('load').addEventListener('click',()=>{
  }).withFailureHandler(err=>{loaded=null;$('importPreview').textContent='No orders loaded.';failure(err);}).loadPilotOrders(monday);
 });
 function showPlan(data){
- busy=false;controls();$('status').textContent=data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':'Route calculated. Times are estimates.';
+ busy=false;candidateId=data.candidateId||null;controls();
+ $('status').textContent=data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
  const results=$('results');results.replaceChildren();
  for(const r of data.routes){
   const box=el('section');box.append(el('h2',r.day+' · '+r.stops.length+' stops'));
@@ -64,13 +68,35 @@ function showPlan(data){
   });results.append(box);
  }
  if(data.unassigned.length){const box=el('section');box.append(el('h2','Unscheduled stops'));data.unassigned.forEach(x=>box.append(el('p',typeof x==='string'?x:'#'+x.orderId+' · '+x.duos+' DUO(s) · '+x.address,'warn')));results.append(box);}
+ if(candidateId){
+  const box=el('section'),save=el('button','Save this test route','secondary');save.type='button';save.id='saveRoute';
+  box.append(el('p','Replaces the previously saved test route on this account.','muted'),save);results.append(box);
+  save.addEventListener('click',()=>{
+   if(busy||!candidateId)return;
+   busy=true;controls();$('status').textContent='Saving and rechecking test orders…';
+   google.script.run.withSuccessHandler(meta=>{
+    busy=false;candidateId=null;controls();$('status').textContent='Saved '+meta.count+' stop(s) for '+meta.monday+'. Open the same app on your phone and select Load saved route.';
+    save.textContent='Route saved';
+   }).withFailureHandler(failure).savePilotRoute(candidateId);
+  });
+ }
+ if(data.restored)$('status').scrollIntoView({block:'start'});
 }
+$('restore').addEventListener('click',()=>{
+ if(busy)return;candidateId=null;busy=true;controls();$('results').replaceChildren();$('status').textContent='Loading and checking saved route…';
+ google.script.run.withSuccessHandler(showPlan).withFailureHandler(failure).loadSavedPilotRoute();
+});
+$('clearSaved').addEventListener('click',()=>{
+ if(busy||!window.confirm('Clear the saved test route from your account?'))return;
+ busy=true;candidateId=null;controls();$('results').replaceChildren();$('status').textContent='Clearing saved route…';
+ google.script.run.withSuccessHandler(()=>{busy=false;controls();$('status').textContent='Saved test route cleared.';}).withFailureHandler(failure).clearSavedPilotRoute();
+});
 $('planner').addEventListener('submit',e=>{
  e.preventDefault();if(busy)return;
  const source=$('source').value;if(source==='sheet'&&!loaded)return;
  const input={source:source};['monday','origin','destination','monStart','monEnd','tueStart','tueEnd','serviceMinutes','addresses'].forEach(k=>input[k]=$(k).value);
  if(source==='sheet'){input.addresses='';input.fingerprint=loaded.fingerprint;}
- busy=true;controls();$('results').replaceChildren();$('status').textContent='Calculating routes…';
+ candidateId=null;busy=true;controls();$('results').replaceChildren();$('status').textContent='Calculating routes…';
  google.script.run.withSuccessHandler(showPlan).withFailureHandler(err=>{
   if(source==='sheet'){loaded=null;$('importPreview').textContent='Reload test orders before retrying.';}
   failure(err);
@@ -78,3 +104,4 @@ $('planner').addEventListener('submit',e=>{
 });
 controls();
 </script></body></html>
+
