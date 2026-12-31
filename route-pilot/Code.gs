@@ -485,13 +485,14 @@ function receiptSheetId_() {
 function receiptDigest_(cycle,stop) {
   return fingerprint_([cycle,stop.orderId,stop.duos,stop.address]).replace(/=+$/,'');
 }
-function fulfillmentRows_(record) {
+function fulfillmentRows_(record,proofHashes) {
   const cycle=cutoffForMonday_(record.monday),publishedAt=new Date().toISOString(),rows=[RECEIPT_HEADERS];
   for(const r of record.plan.routes)for(const stop of r.stops){
     const state=deliveryState_(record,stop.orderId);
     if(state.status!=='delivered')continue;
     if(!state.proof||!state.updatedAt)throw new Error('Delivered order #'+stop.orderId+' has no verified photo. Nothing published.');
-    privateProofAttachment_(state,stop.orderId);
+    const proof=privateProofAttachment_(state,stop.orderId);
+    if(proofHashes)proofHashes[stop.orderId]=md5Hex_(proof.getBytes());
     const digest=receiptDigest_(cycle,stop);
     const receipt=fingerprint_([cycle,stop.orderId,digest,state.updatedAt,state.proof.fileId]).replace(/=+$/,'');
     rows.push(['TEST ONLY',cycle,stop.orderId,stop.duos,'delivered',state.updatedAt,'verified',digest,receipt,publishedAt]);
@@ -583,19 +584,18 @@ function savePilotRoute(candidateId) {
 // view its last recorded delivery history only when every saved stop has a
 // matching published receipt and the private proof still verifies. This is
 // driver-side history, not an independent WooCommerce completion check.
-function completedHistoryView_(record) {
+function historyStops_(record) {
+  if(!record||record.mode!=='TEST ONLY'||!record.plan||!Array.isArray(record.plan.routes)||!Array.isArray(record.plan.unassigned)||record.plan.unassigned.length)return null;
+  cutoffForMonday_(record.monday);
   const stops=record.plan.routes.flatMap(r=>r.stops);
-  if(!stops.length||stops.length!==record.plan.count||new Set(stops.map(s=>s.orderId)).size!==stops.length||
-    stops.some(s=>{const state=deliveryState_(record,s.orderId);return state.status!=='delivered'||!state.proof||!state.updatedAt;}))return null;
-  // Never create a receipt spreadsheet or publish anything during a history read.
-  const stored=PropertiesService.getUserProperties().getProperty(RECEIPT_SHEET_KEY);
-  if(!driveId_(stored))return null;
-  const id=receiptSheetId_();
-  if(id!==stored)throw new Error('The saved receipt spreadsheet changed.');
-  const range='/'+encodeURIComponent(id)+'/values/'+encodeURIComponent("'"+RECEIPT_TAB+"'!A1:J101");
-  const rows=receiptSheetsRequest_(range+'?valueRenderOption=UNFORMATTED_VALUE').values||[];
-  if(rows.length!==stops.length+1||JSON.stringify(rows[0])!==JSON.stringify(RECEIPT_HEADERS))throw new Error('Completed history receipts could not be matched.');
-  const expected=fulfillmentRows_(record); // rechecks private photos; no writes
+  if(!stops.length||stops.length>36||stops.length!==record.plan.count||new Set(stops.map(s=>s.orderId)).size!==stops.length||
+    stops.some(s=>{const state=deliveryState_(record,s.orderId);return typeof s.orderId!=='string'||!/^[1-9][0-9]{0,9}$/.test(s.orderId)||!Number.isSafeInteger(s.duos)||s.duos<1||state.status!=='delivered'||!state.proof||!state.updatedAt;}))return null;
+  return stops;
+}
+function verifyHistoryReceipts_(record,rows,proofHashes) {
+  const stops=historyStops_(record);
+  if(!stops||!Array.isArray(rows)||rows.length!==stops.length+1||JSON.stringify(rows[0])!==JSON.stringify(RECEIPT_HEADERS))throw new Error('Completed history receipts could not be matched.');
+  const expected=fulfillmentRows_(record,proofHashes); // rechecks private photos; no writes
   const seen=new Set();
   for(const row of rows.slice(1)){
     if(!Array.isArray(row)||row.length!==10||seen.has(row[2]))throw new Error('Completed history receipts could not be matched.');
@@ -606,11 +606,155 @@ function completedHistoryView_(record) {
       !Number.isFinite(t)||!Number.isFinite(delivered)||t<delivered||t>Date.now()+300000||
       new Date(t).toISOString()!==row[9])throw new Error('Completed history receipts could not be matched.');
   }
+}
+function readOnlyHistoryView_(record) {
   const view=savedRouteView_(record,true);
   view.historyOnly=true;
   view.receiptsVerified=true;
   view.automation=Object.assign({},view.automation,{active:false,enabled:false});
   return view;
+}
+function completedHistoryView_(record,capture) {
+  if(!historyStops_(record))return null;
+  // Never create a receipt spreadsheet or publish anything during a history read.
+  const stored=PropertiesService.getUserProperties().getProperty(RECEIPT_SHEET_KEY);
+  if(!driveId_(stored))return null;
+  const id=receiptSheetId_();
+  if(id!==stored)throw new Error('The saved receipt spreadsheet changed.');
+  const range='/'+encodeURIComponent(id)+'/values/'+encodeURIComponent("'"+RECEIPT_TAB+"'!A1:J101");
+  const rows=receiptSheetsRequest_(range+'?valueRenderOption=UNFORMATTED_VALUE').values||[];
+  const hashes=capture?{}:null;
+  verifyHistoryReceipts_(record,rows,hashes);
+  if(capture){capture.rows=rows;capture.proofHashes=hashes;}
+  return readOnlyHistoryView_(record);
+}
+// Explicit, owner-only, read-back-verified private archive. The archive is
+// independent of the current saved route and the rotating receipt snapshot.
+const ARCHIVE_FOLDER_KEY='MOODIE_TEST_ARCHIVE_FOLDER_ID';
+const ARCHIVE_KIND='moodie-test-history-v1';
+const ARCHIVE_FIELDS=PROOF_FIELDS+',name,createdTime';
+const ARCHIVE_LIMIT=128*1024;
+function archiveFolder_(create) {
+  const props=PropertiesService.getUserProperties(),mime='application/vnd.google-apps.folder';
+  let id=props.getProperty(ARCHIVE_FOLDER_KEY),folder;
+  if(!id){
+    if(!create)return null;
+    folder=privateDriveFile_(driveRequest_('drive/v3/files?fields='+encodeURIComponent(PROOF_FIELDS),{method:'post',contentType:'application/json',payload:JSON.stringify({name:'Moodie TEST Delivery History',mimeType:mime,appProperties:{moodieKind:ARCHIVE_KIND+'-folder'}})}),mime);
+    id=folder.id;
+  }else{
+    if(!driveId_(id))throw new Error('Invalid private archive folder configuration.');
+    folder=privateDriveFile_(driveRequest_('drive/v3/files/'+encodeURIComponent(id)+'?fields='+encodeURIComponent(PROOF_FIELDS)),mime);
+  }
+  if(folder.id!==id||!folder.appProperties||folder.appProperties.moodieKind!==ARCHIVE_KIND+'-folder')throw new Error('Private delivery history folder could not be verified.');
+  if(create&&!props.getProperty(ARCHIVE_FOLDER_KEY))props.setProperty(ARCHIVE_FOLDER_KEY,id);
+  return id;
+}
+function archiveKey_(record) {
+  return fingerprint_([routeVersion_(record),record.monday,record.fingerprint]).replace(/=+$/,'');
+}
+function archiveFile_(file,folder) {
+  privateDriveFile_(file,'application/json');
+  const a=file.appProperties||{};
+  if(!Array.isArray(file.parents)||file.parents.length!==1||file.parents[0]!==folder||a.moodieKind!==ARCHIVE_KIND||
+    !/^[A-Za-z0-9_-]{43}$/.test(a.archiveKey||'')||!/^[A-Za-z0-9_-]{43}$/.test(a.archiveDigest||'')||
+    !/^\d{4}-\d{2}-\d{2}$/.test(a.monday||'')||!Number.isSafeInteger(Number(file.size))||Number(file.size)<1||Number(file.size)>ARCHIVE_LIMIT||
+    !/^[a-f0-9]{32}$/.test(file.md5Checksum||''))throw new Error('Private archive file metadata could not be verified.');
+  return file;
+}
+function archiveOrderIds_(file) {
+  return Object.keys(file.appProperties).filter(k=>/^order_[1-9][0-9]{0,9}$/.test(k)&&file.appProperties[k]==='1').map(k=>k.slice(6)).sort((a,b)=>Number(a)-Number(b));
+}
+function archiveList_(folder,filters) {
+  let q="'"+folder+"' in parents and trashed = false and appProperties has { key='moodieKind' and value='"+ARCHIVE_KIND+"' }";
+  for(const [key,value] of Object.entries(filters.matches||{}))q+=" and appProperties has { key='"+key+"' and value='"+value+"' }";
+  const suffix='drive/v3/files?q='+encodeURIComponent(q)+'&fields='+encodeURIComponent('nextPageToken,files('+ARCHIVE_FIELDS+')')+'&pageSize=25&orderBy=createdTime%20desc'+(filters.pageToken?'&pageToken='+encodeURIComponent(filters.pageToken):'');
+  const result=driveRequest_(suffix);
+  return {files:(result.files||[]).map(f=>archiveFile_(f,folder)),nextPageToken:result.nextPageToken||null};
+}
+function readArchive_(file,folder) {
+  archiveFile_(file,folder);
+  const response=UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(file.id)+'?alt=media',{method:'get',headers:{Authorization:'Bearer '+ScriptApp.getOAuthToken()},muteHttpExceptions:true,followRedirects:false});
+  if(response.getResponseCode()!==200)throw new Error('Private delivery archive could not be read.');
+  const bytes=response.getContent();
+  if(bytes.length!==Number(file.size)||md5Hex_(bytes)!==file.md5Checksum)throw new Error('Delivery archive checksum mismatch.');
+  let payload;
+  try{payload=JSON.parse(Utilities.newBlob(bytes).getDataAsString('UTF-8'));}catch(e){throw new Error('Invalid delivery archive data.');}
+  if(!payload||typeof payload!=='object')throw new Error('Invalid delivery archive data.');
+  const a=file.appProperties,record=payload.record,stops=historyStops_(record);
+  if(payload.schema!==1||payload.kind!==ARCHIVE_KIND||!stops||a.archiveKey!==archiveKey_(record)||a.monday!==record.monday||
+    a.archiveDigest!==fingerprint_(payload).replace(/=+$/,'')||
+    JSON.stringify(archiveOrderIds_(file))!==JSON.stringify(stops.map(s=>s.orderId).sort((x,y)=>Number(x)-Number(y))))throw new Error('Delivery archive digest or order index mismatch.');
+  const hashes={};
+  verifyHistoryReceipts_(record,payload.receipts,hashes);
+  if(!payload.proofHashes||Object.keys(payload.proofHashes).length!==stops.length||stops.some(s=>payload.proofHashes[s.orderId]!==hashes[s.orderId]))throw new Error('Archived delivery proof no longer matches the archived checksum.');
+  const view=readOnlyHistoryView_(record);
+  view.archived=true;view.archivedAt=payload.archivedAt;view.archiveId=file.id;
+  return {payload:payload,view:view};
+}
+function archivePilotHistory(input) {
+  requireOwner_();
+  if(!input||input.confirm!==true)throw new Error('Explicit test archive confirmation required.');
+  return savedRouteLock_(()=>{
+    const record=readSavedRoute_();
+    if(!record||input.routeVersion!==routeVersion_(record)||!historyStops_(record))throw new Error('Load the fully delivered saved test route first.');
+    let inactive=false;
+    try{routeUsable_(record);}catch(e){if(!e.inactiveTestRoute)throw e;inactive=true;}
+    if(!inactive)throw new Error('Only inactive, fully delivered test routes may be archived.');
+    const key=archiveKey_(record),existingFolder=archiveFolder_(false);
+    if(existingFolder){
+      const existing=archiveList_(existingFolder,{matches:{archiveKey:key}});
+      if(existing.nextPageToken||existing.files.length>1)throw new Error('Duplicate archive records found. Inspect private Drive.');
+      if(existing.files.length){
+        const verified=readArchive_(existing.files[0],existingFolder);
+        if(fingerprint_(verified.payload.record)!==fingerprint_(record))throw new Error('The saved route differs from its existing archive. No archive overwritten.');
+        return verified.view;
+      }
+    }
+    const capture={};
+    if(!completedHistoryView_(record,capture))throw new Error('Verified published receipts and private proof are required.');
+    const payload={schema:1,kind:ARCHIVE_KIND,archivedAt:new Date().toISOString(),record:record,receipts:capture.rows,proofHashes:capture.proofHashes};
+    const body=JSON.stringify(payload),bytes=Utilities.newBlob(body).getBytes();
+    if(bytes.length>ARCHIVE_LIMIT)throw new Error('Delivery archive exceeds the permitted size.');
+    const folder=existingFolder||archiveFolder_(true),appProperties={moodieKind:ARCHIVE_KIND,archiveKey:key,archiveDigest:fingerprint_(payload).replace(/=+$/,''),monday:record.monday};
+    for(const stop of historyStops_(record))appProperties['order_'+stop.orderId]='1';
+    const boundary='moodie_archive_'+Utilities.getUuid();
+    const meta={name:'TEST delivery history '+record.monday+' '+key.slice(0,10)+'.json',mimeType:'application/json',parents:[folder],appProperties:appProperties};
+    const start='--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify(meta)+'\r\n--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n';
+    const end='\r\n--'+boundary+'--\r\n';
+    const file=driveRequest_('upload/drive/v3/files?uploadType=multipart&fields='+encodeURIComponent(ARCHIVE_FIELDS),{method:'post',contentType:'multipart/related; boundary='+boundary,payload:Utilities.newBlob(start).getBytes().concat(bytes,Utilities.newBlob(end).getBytes())});
+    if(file.md5Checksum!==md5Hex_(bytes))throw new Error('Archive write checksum not confirmed. Search history before retrying.');
+    archiveFile_(file,folder);
+    const metadata=driveRequest_('drive/v3/files/'+encodeURIComponent(file.id)+'?fields='+encodeURIComponent(ARCHIVE_FIELDS));
+    if(metadata.id!==file.id)throw new Error('Archive ID mismatch. Search history before retrying.');
+    const verified=readArchive_(metadata,folder);
+    if(fingerprint_(verified.payload)!==fingerprint_(payload))throw new Error('Archive readback differs. Search history before retrying.');
+    return verified.view;
+  });
+}
+function searchPilotHistory(input) {
+  requireOwner_();input=input||{};
+  const monday=String(input.monday||''),order=String(input.orderId||'').trim(),pageToken=String(input.pageToken||'');
+  if(monday)cutoffForMonday_(monday);
+  if(order&&!/^[1-9][0-9]{0,9}$/.test(order))throw new Error('Enter a valid order number.');
+  if(pageToken.length>2000)throw new Error('Invalid archive page token.');
+  return savedRouteLock_(()=>{
+    const folder=archiveFolder_(false);
+    if(!folder)return {records:[],nextPageToken:null};
+    const matches={};if(monday)matches.monday=monday;if(order)matches['order_'+order]='1';
+    const listed=archiveList_(folder,{matches:matches,pageToken:pageToken});
+    return {records:listed.files.map(f=>({archiveId:f.id,monday:f.appProperties.monday,orderIds:archiveOrderIds_(f),createdAt:f.createdTime||null})),nextPageToken:listed.nextPageToken};
+  });
+}
+function loadPilotArchive(id) {
+  requireOwner_();
+  if(!driveId_(id))throw new Error('Choose a saved history record.');
+  return savedRouteLock_(()=>{
+    const folder=archiveFolder_(false);
+    if(!folder)throw new Error('No private delivery history folder yet.');
+    const file=driveRequest_('drive/v3/files/'+encodeURIComponent(id)+'?fields='+encodeURIComponent(ARCHIVE_FIELDS));
+    if(file.id!==id)throw new Error('Archive ID mismatch.');
+    return readArchive_(file,folder).view;
+  });
 }
 function loadSavedPilotRoute() {
   requireOwner_();
