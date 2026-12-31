@@ -4,12 +4,12 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <base target="_top"><title>Moodie Route Planner</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}input[type=checkbox]{width:auto;margin-right:8px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
+*{box-sizing:border-box}body{margin:0;background:#f7f2e9;color:#312521;font:15px/1.5 system-ui,sans-serif}main{max-width:760px;padding:24px 16px;margin:auto}header{background:#482039;color:#fff;border-radius:16px;padding:22px;margin-bottom:18px}h1,h2{font-family:Georgia,serif;margin:0 0 8px}header p{margin:0;color:#f0d9ba}section,form{background:#fffaf4;border:1px solid #e0d5c9;border-radius:14px;padding:18px;margin:16px 0}label{display:block;font-weight:650;margin:12px 0 4px}input,textarea,select{width:100%;font:inherit;border:1px solid #b8a99d;border-radius:8px;padding:10px;background:white}textarea{min-height:160px;resize:vertical}button,.nav{display:block;border:0;border-radius:9px;padding:12px 15px;font:inherit;font-weight:700;color:white;background:#482039;text-align:center;text-decoration:none;cursor:pointer}button{width:100%;margin-top:18px}input[type=checkbox]{width:auto;margin-right:8px}button:disabled{opacity:.5;cursor:wait}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.muted{font-size:13px;color:#76635d}.stop{padding:12px 0;border-top:1px solid #e0d5c9}.nav{background:#37664e;margin-top:8px}.warn{color:#8e342a;font-weight:700} .delivery-progress{background:#edf3ee;border-radius:10px;padding:12px;margin:12px 0}.delivery-progress progress{width:100%;height:12px;accent-color:#37664e}.delivery-state{margin:12px 0 4px;font-weight:700}.delivery-state.delivered{color:#37664e}.delivery-state.issue{color:#8e342a}.delivery-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.delivery-actions button{margin:0;font-size:14px;padding:10px}.delivery-actions .wide{grid-column:1/-1}.delivery-actions .outline{color:#482039;background:transparent;border:1px solid #b8a99d}#status{white-space:pre-wrap}#status:empty{display:none}[hidden]{display:none!important}.import-preview{margin-top:12px}.import-preview ul{padding-left:20px;margin:8px 0}.secondary{background:#37664e}
 </style></head>
 <body><main>
 <header><h1>Moodie Route Planner</h1><p>Plan Monday first. Use Tuesday when needed.</p></header>
 <section><h2>Saved test route</h2><p class="muted">Retrieve the last saved route on this account without recalculating. It will be checked against the current test-order snapshot.</p><button class="secondary" type="button" id="restore">Load saved route</button><button type="button" id="clearSaved">Clear saved route</button><button class="secondary" type="button" id="checkSave">Check route saving (no optimization)</button></section>
-<form id="planner"><h2>Route settings</h2><p class="muted">Private pilot — test addresses only. No live orders, messages, or delivery status updates.</p>
+<form id="planner"><h2>Route settings</h2><p class="muted">Private pilot — test addresses only. Test delivery status is stored only in this planner. No live orders, messages or WooCommerce status changes.</p>
 <label for="monday">Delivery Monday</label><input id="monday" type="date" required>
 <label for="origin">Departure address</label><input id="origin" required maxlength="300" autocomplete="off" placeholder="Street, city, state, ZIP">
 <label for="destination">Return address (optional)</label><input id="destination" maxlength="300" autocomplete="off" placeholder="Same as departure if blank">
@@ -37,6 +37,7 @@ function controls(){
  $('restore').disabled=busy;$('clearSaved').disabled=busy;$('checkSave').disabled=busy;
  $('autoSaveLabel').hidden=!sheet;$('autoSave').disabled=busy||!sheet;
  const save=$('saveRoute');if(save)save.disabled=busy||!candidateId;
+ document.querySelectorAll('.delivery-actions button').forEach(button=>button.disabled=busy);
 }
 function invalidate(){
  loaded=null;candidateId=null;$('importPreview').textContent='Choose a delivery Monday, then load test orders.';$('results').replaceChildren();$('status').textContent='';controls();
@@ -76,19 +77,64 @@ $('checkSave').addEventListener('click',()=>{
   $('status').scrollIntoView({block:'start'});
  });
 });
-function showPlan(data){
+const stateLabels={pending:'Pending',out_for_delivery:'Out for delivery',delivered:'Delivered',issue:'Delivery issue'};
+function formatDeliveryTime(value){
+ return new Date(value).toLocaleString('en-US',{timeZone:'America/Chicago',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})+' CT';
+}
+function changeDelivery(data,stop,state,action){
+ if(busy)return;
+ if(action==='deliver'&&!window.confirm('Mark order #'+stop.orderId+' delivered for this TEST route only?'))return;
+ if(action==='reset'&&!window.confirm('Reset the test delivery status for this order?'))return;
+ busy=true;controls();$('status').textContent='Saving test delivery status…';
+ let settled=false;
+ const timer=setTimeout(()=>finish(null,new Error('No response. Load saved route to verify the status before retrying.')),30000);
+ function finish(result,error){
+  if(settled)return;settled=true;clearTimeout(timer);
+  if(error){
+   $('results').replaceChildren();failure(error);$('status').textContent+=' Load saved route before retrying.';$('status').scrollIntoView({block:'start'});return;
+  }
+  showPlan(result,stop.orderId);
+  $('status').textContent='Test delivery status saved. No customer message or WooCommerce update sent.';
+ }
+ try{
+  google.script.run.withSuccessHandler(result=>finish(result,null)).withFailureHandler(error=>finish(null,error)).updatePilotDelivery({routeVersion:data.routeVersion,orderId:stop.orderId,expectedRevision:state.revision,action:action});
+ }catch(error){finish(null,error);}
+}
+function showPlan(data,focusOrder){
  busy=false;candidateId=data.candidateId||null;controls();
  $('status').textContent=data.restored?'Saved route loaded for '+data.monday+' · Test snapshot verified. No optimization run used. Times are estimates.':data.savedAt?'Route calculated and saved for '+data.monday+'. Load saved route on your phone. Times are estimates.':data.saveError?data.saveError:data.unassigned.length?'Some stops could not be scheduled. Review before relying on this route.':data.saveUnavailable?'Route calculated, but saving is unavailable. Times are estimates.':'Route calculated. Times are estimates.';
  const results=$('results');results.replaceChildren();
+ if(data.routeVersion&&data.deliveryProgress){
+  const states=Object.values(data.deliveryProgress),done=states.filter(x=>x.status==='delivered').length,issues=states.filter(x=>x.status==='issue').length;
+  const overview=el('section');overview.append(el('h2','Delivery progress'),el('p','TEST ONLY · No customer notifications or WooCommerce updates.','muted'));
+  const progress=el('div',null,'delivery-progress'),bar=el('progress');bar.max=states.length;bar.value=done;bar.setAttribute('aria-label','Delivered stops');
+  progress.append(el('strong',done+' of '+states.length+' stops delivered'),bar,el('div',(states.length-done)+' remaining · '+issues+' issue(s)','muted'));overview.append(progress);results.append(overview);
+ }
  for(const r of data.routes){
   const box=el('section');box.append(el('h2',r.day+' · '+r.stops.length+' stops'));
+  if(data.deliveryProgress){const done=r.stops.filter(s=>data.deliveryProgress[s.orderId].status==='delivered').length;box.append(el('p',done+' of '+r.stops.length+' delivered','muted'));}
   const minutes=r.duration?Math.round(parseFloat(r.duration)/60):null;
   box.append(el('p',(r.meters/1609.344).toFixed(1)+' mi'+(minutes!==null?' · '+Math.floor(minutes/60)+'h '+minutes%60+'m total':''),'muted'));
   r.stops.forEach((s,i)=>{
-   const stop=el('div',null,'stop');stop.append(el('strong',(i+1)+'. '+s.address));
+   const stop=el('div',null,'stop');if(s.orderId)stop.id='stop-'+s.orderId;stop.append(el('strong',(i+1)+'. '+s.address));
    if(s.orderId)stop.append(el('div','Order #'+s.orderId+' · '+s.duos+' DUO(s)','muted'));
    if(s.eta)stop.append(el('div',new Date(s.eta).toLocaleString('en-US',{timeZone:'America/Chicago',hour:'numeric',minute:'2-digit'})+' CT estimated','muted'));
-   const a=el('a','Navigate in Google Maps','nav');a.target='_blank';a.rel='noopener noreferrer';a.href='https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(s.navigationAddress||s.address)+'&travelmode=driving&dir_action=navigate';stop.append(a);box.append(stop);
+   const a=el('a','Navigate in Google Maps','nav');a.target='_blank';a.rel='noopener noreferrer';a.href='https://www.google.com/maps/dir/?api=1&destination='+encodeURIComponent(s.navigationAddress||s.address)+'&travelmode=driving&dir_action=navigate';stop.append(a);
+   if(data.routeVersion&&data.deliveryProgress&&s.orderId){
+    const state=data.deliveryProgress[s.orderId];
+    stop.append(el('div',stateLabels[state.status], 'delivery-state '+state.status));
+    if(state.updatedAt)stop.append(el('div',(state.status==='delivered'?'Delivered: ':'Updated: ')+formatDeliveryTime(state.updatedAt),'muted'));
+    const actions=el('div',null,'delivery-actions');
+    function addAction(label,action,cls){const button=el('button',label,cls);button.type='button';button.addEventListener('click',()=>changeDelivery(data,s,state,action));actions.append(button);}
+    if(state.status==='pending'||state.status==='issue')addAction('Start delivery','start','secondary wide');
+    if(state.status!=='delivered'){
+     addAction('Mark delivered','deliver','secondary');
+     if(state.status!=='issue')addAction('Delivery issue','issue','outline');
+    }
+    if(state.status!=='pending')addAction('Reset test status','reset','outline wide');
+    stop.append(actions);
+   }
+   box.append(stop);
   });results.append(box);
  }
  if(data.unassigned.length){const box=el('section');box.append(el('h2','Unscheduled stops'));data.unassigned.forEach(x=>box.append(el('p',typeof x==='string'?x:'#'+x.orderId+' · '+x.duos+' DUO(s) · '+x.address,'warn')));results.append(box);}
@@ -99,19 +145,20 @@ function showPlan(data){
    if(busy||!candidateId)return;
    busy=true;controls();$('status').textContent='Saving and rechecking test orders…';
    saveRequest(candidateId,meta=>{
-    busy=false;candidateId=null;controls();$('status').textContent='Saved '+meta.count+' stop(s) for '+meta.monday+'. Open the same app on your phone and select Load saved route.';
-    save.textContent='Route saved';
+    showPlan(meta);
    });
   });
  }
- if(data.restored)$('status').scrollIntoView({block:'start'});
+ controls();
+ if(focusOrder&&$('stop-'+focusOrder))$('stop-'+focusOrder).scrollIntoView({block:'start'});
+ else if(data.restored)$('status').scrollIntoView({block:'start'});
 }
 $('restore').addEventListener('click',()=>{
  if(busy)return;candidateId=null;busy=true;controls();$('results').replaceChildren();$('status').textContent='Loading and checking saved route…';
  google.script.run.withSuccessHandler(showPlan).withFailureHandler(failure).loadSavedPilotRoute();
 });
 $('clearSaved').addEventListener('click',()=>{
- if(busy||!window.confirm('Clear the saved test route from your account?'))return;
+ if(busy||!window.confirm('Clear the saved test route AND its test delivery progress from your account?'))return;
  busy=true;candidateId=null;controls();$('results').replaceChildren();$('status').textContent='Clearing saved route…';
  google.script.run.withSuccessHandler(()=>{busy=false;controls();$('status').textContent='Saved test route cleared.';}).withFailureHandler(failure).clearSavedPilotRoute();
 });
